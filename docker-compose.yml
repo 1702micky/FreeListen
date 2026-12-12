@@ -2,7 +2,7 @@ services:
   freelisten:
     # Pulls the published image by default. `build: .` is kept alongside it so
     # `docker compose build` works locally without editing this file.
-    image: ghcr.io/alextheguy1/freelisten:latest
+    image: ghcr.io/1702micky/freelisten:m3u-preview
     build: .
     container_name: freelisten
     ports:
