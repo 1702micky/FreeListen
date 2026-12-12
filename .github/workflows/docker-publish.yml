@@ -2,7 +2,7 @@ name: Build and publish Docker image
 
 on:
   push:
-    branches: [main]
+    branches: [main, m3u-preview]
     tags: ["v*.*.*"]
   # yt-dlp is downloaded at build time and YouTube breaks it every few weeks,
   # so rebuild weekly to keep :latest current even when no code has changed.
@@ -11,7 +11,19 @@ on:
   workflow_dispatch: {}
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci --ignore-scripts --omit=dev
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -38,6 +50,8 @@ jobs:
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
+            type=raw,value=m3u-preview,enable=${{ github.ref == 'refs/heads/m3u-preview' }}
+            type=sha,prefix=sha-
 
       - uses: docker/build-push-action@v6
         with:
