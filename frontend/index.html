@@ -379,6 +379,13 @@
   .library-check input, .album-track input { width: auto; flex: 0 0 auto; accent-color: var(--accent); }
   .library-file-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px; border-bottom: 1px solid var(--border); }
   .library-file-row > div:first-child { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+  .duplicate-group { border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin: 12px 0; background: var(--card); }
+  .duplicate-options { display:flex; flex-direction:column; gap: 8px; margin: 12px 0; }
+  .duplicate-option { border:1px solid var(--border); border-radius:8px; padding:10px; overflow-wrap:anywhere; }
+  .duplicate-option label { display:flex; align-items:center; gap:6px; margin:4px 0; }
+  .duplicate-option input { width:auto; flex:0 0 auto; accent-color:var(--accent); }
+  .duplicate-option .muted-small { margin-top:4px; }
+  .duplicate-group .toolbar-actions { margin: 0; flex-wrap: wrap; }
   .library-editor { width: 100%; min-height: 240px; padding: 10px; background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; font-family: monospace; resize: vertical; }
   .library-notice { padding: 12px; color: var(--muted); }
   /* auto keeps the footer at the bottom of the viewport on a short page
@@ -2252,7 +2259,7 @@
         const existing = new Set(libraryItems.map(t => t.path));
         librarySelected = new Set([...librarySelected].filter(p => existing.has(p)));
         filterLibrary();
-      } else if (view === "trash") renderTrash(data.items || []);
+      } else if (view === "trash") renderTrash(data.items || [], data.merges || []);
       else if (view === "duplicates") renderDuplicates(data.groups || []);
       else { playlistEditor = null; renderPlaylists(data.items || []); }
     } catch (err) {
@@ -2265,21 +2272,84 @@
   function libraryButton(label, action, value) {
     return '<button type="button" class="toolbar-btn" data-library-action="' + action + '" data-value="' + esc(value) + '">' + esc(label) + '</button>';
   }
-  function renderDuplicates(groups) {
-    librarySummary.textContent = groups.length + " possible duplicate groups";
-    libraryContainer.innerHTML = '<div class="library-notice">Same title and artist. Different albums, durations or versions may be intentional. No files are automatically deleted.</div>' +
-      (groups.length ? groups.map(group => '<div class="library-file-row"><div><strong>' + esc(group.artist + " — " + group.title) +
-      '</strong>' + group.items.map(item => '<div class="muted-small">' + esc(item.path) +
-      (item.durationMs ? " · " + Math.round(item.durationMs / 1000) + " s" : "") + '</div>').join("") + '</div></div>').join("") :
-      '<div class="empty-state">No possible duplicates found.</div>');
+  let duplicateGroups = [];
+  function duplicateDetails(item) {
+    const duration = item.durationMs ? Math.floor(item.durationMs/60000) + ":" + String(Math.round(item.durationMs/1000)%60).padStart(2,"0") : "";
+    return [item.album || "No album",item.format, duration, fmtSize(item.size),
+      item.bitrate ? "~" + item.bitrate + " kbps" : ""].filter(Boolean).join(" · ");
   }
-  function renderTrash(items) {
-    librarySummary.textContent = items.length + " trash entries";
-    libraryContainer.innerHTML = '<div class="library-notice">Files are permanently removed after 30 days. Restore never overwrites an existing file.</div>' +
-      (items.length ? items.map(item => '<div class="library-file-row"><div><strong>' + esc(item.path || item.id) + '</strong><div class="muted-small">' +
+  function recommendedCopy(items) {
+    // Guidance only: FLAC usually retains more fidelity, and album placement
+    // can retain track order. Bitrate is not a quality comparison across codecs.
+    const score = i => (i.format === "FLAC" ? 2 : 0) + (i.album ? 1 : 0);
+    const sorted = [...items].sort((a,b)=>score(b)-score(a) || (a.format===b.format ? (b.bitrate||0)-(a.bitrate||0) : 0));
+    return sorted[0]?.path;
+  }
+  function renderDuplicates(groups) {
+    duplicateGroups = groups;
+    librarySummary.textContent = groups.length + " possible duplicate groups";
+    libraryContainer.innerHTML = '<div class="library-notice">Choose the copy to keep and the copies to merge. Check the album, duration and format: recordings may differ. Only after confirmation will M3U references be updated and the selected copies moved to Trash for 30 days.</div>' +
+      (groups.length ? groups.map((group,i) => {
+        const recommended=recommendedCopy(group.items);
+        return '<section class="duplicate-group" data-duplicate-group="' + i + '"><strong>' + esc(group.artist + " — " + group.title) +
+          '</strong><div class="duplicate-options">' + group.items.map((item,k) => '<div class="duplicate-option"><strong>' + esc(item.path) +
+          '</strong><div class="muted-small">' + esc(duplicateDetails(item)) + '</div>' +
+          (item.path === recommended ? '<div class="muted-small">Suggested keeper based on format and album (not verified audio quality)</div>' : '') +
+          '<label><input type="radio" name="keep-duplicate-' + i + '" data-duplicate-keep="' + k + '"> Keep this copy</label>' +
+          '<label><input type="checkbox" data-duplicate-remove="' + k + '"> Move this copy to Trash</label></div>').join("") +
+          '</div><div class="toolbar-actions"><button type="button" class="toolbar-btn" data-library-action="merge-duplicates" data-value="' + i + '" disabled>Preview merge</button></div></section>';
+      }).join("") : '<div class="empty-state">No possible duplicates found.</div>');
+  }
+  function updateDuplicateSelection(section) {
+    const keeper=section.querySelector("[data-duplicate-keep]:checked");
+    for(const box of section.querySelectorAll("[data-duplicate-remove]")){
+      box.disabled=!!keeper && box.dataset.duplicateRemove===keeper.dataset.duplicateKeep;
+      if(box.disabled) box.checked=false;
+    }
+    section.querySelector('[data-library-action="merge-duplicates"]').disabled=!keeper ||
+      !section.querySelector("[data-duplicate-remove]:checked");
+  }
+  libraryContainer.addEventListener("change", e=>{
+    const section=e.target.closest("[data-duplicate-group]");
+    if(section) updateDuplicateSelection(section);
+  });
+  async function mergeDuplicates(button) {
+    const section=button.closest("[data-duplicate-group]");
+    const group=duplicateGroups[Number(button.dataset.value)];
+    const keeper=section.querySelector("[data-duplicate-keep]:checked");
+    if(!group || !keeper) return;
+    const keep=group.items[Number(keeper.dataset.duplicateKeep)].path;
+    const remove=[...section.querySelectorAll("[data-duplicate-remove]:checked")]
+      .map(box=>group.items[Number(box.dataset.duplicateRemove)].path);
+    if(!remove.length) return;
+    button.disabled=true;
+    try {
+      const preview=await libraryApi("/api/library/duplicates/preview","POST",{keep,remove});
+      const details=preview.playlists.slice(0,20).map(p=>p.path+" ("+p.count+" references)").join("\n");
+      const warning=preview.warnings?.length ? "\nWARNING: metadata suggest different editions or durations:\n"+preview.warnings.join("\n")+"\nOnly continue if these are truly interchangeable.\n" : "";
+      if(!confirm("Keep:\n"+keep+"\n\nMove to Trash:\n"+remove.join("\n")+
+        "\n\nUpdate "+preview.references+" references in "+preview.playlists.length+" M3U playlists.\n"+details+
+        (preview.playlists.length>20?"\n… and more":"")+warning+
+        "\nUndo available in Trash for 30 days if the playlists have not changed. Continue?")) return;
+      const result=await libraryApi("/api/library/duplicates/merge","POST",{keep,remove,token:preview.token,confirm:true});
+      showToast("completed","Duplicates merged",result.merge.references+" playlist references updated");
+      await refreshLibrary();
+    } finally { if(button.isConnected) updateDuplicateSelection(section); }
+  }
+  function renderTrash(items, merges) {
+    const normal=items.filter(item=>!item.mergeId);
+    librarySummary.textContent = items.length + " trash entries · " + merges.length + " merges";
+    const merged = merges.map(m=>'<div class="library-file-row"><div><strong>' +
+      esc(m.error ? "Merge journal "+m.id : "Merged into "+m.keep) + '</strong><div class="muted-small">' +
+      esc(m.error || (m.removed.length+" copies · "+m.playlistCount+" playlists · "+m.state+
+        " · Expires: "+new Date(m.expiresAt).toLocaleString())) + '</div>' +
+      (m.removed||[]).map(p=>'<div class="muted-small">'+esc(p)+'</div>').join("")+
+      '</div>' + (m.error || m.state==="expiring" ? '' : libraryButton("Undo merge","undo-merge",m.id)) + '</div>').join("");
+    libraryContainer.innerHTML = '<div class="library-notice">Files are permanently removed after 30 days. Merged copies are restored together with their original playlist references; conflicting edits are never overwritten.</div>' + merged +
+      (normal.length ? normal.map(item => '<div class="library-file-row"><div><strong>' + esc(item.path || item.id) + '</strong><div class="muted-small">' +
         esc(item.error || ("Expires: " + new Date(item.expiresAt).toLocaleString() + " · " + fmtSize(item.size))) +
         '</div></div>' + (item.error ? '' : libraryButton("Restore", "restore", item.id) + libraryButton("Delete permanently", "purge", item.id)) + '</div>').join("") :
-        '<div class="empty-state">Trash is empty.</div>');
+        (!merges.length ? '<div class="empty-state">Trash is empty.</div>' : ''));
   }
   function renderPlaylists(items) {
     librarySummary.textContent = items.length + " playlists";
@@ -2300,7 +2370,13 @@
     await withLibraryAction(async () => {
       const trash = "/api/library/trash/" + encodeURIComponent(value);
       const playlist = "/api/library/playlists/" + encodeURIComponent(value);
-      if (action === "restore") { await libraryApi(trash + "/restore", "POST", {}); }
+      if (action === "merge-duplicates") { await mergeDuplicates(button); return; }
+      else if (action === "undo-merge") {
+        if (!confirm("Restore all merged copies and their original M3U references?")) return;
+        await libraryApi("/api/library/merges/"+encodeURIComponent(value)+"/undo","POST",{confirm:true});
+        showToast("completed","Merge undone","Files and playlist references restored");
+      }
+      else if (action === "restore") { await libraryApi(trash + "/restore", "POST", {}); }
       else if (action === "purge") {
         if (!confirm("Permanently delete this file? This cannot be undone.")) return;
         await libraryApi(trash + "/purge", "POST", { confirm: true });
