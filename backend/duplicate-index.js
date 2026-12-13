@@ -133,7 +133,7 @@ function createDuplicateIndex({ root, cacheFile, probe, refreshMs = 30000, warn 
           if(!tags || !absolute(rel) || fingerprint(full)!==stamp) continue;
           next.set(rel,{ path:rel, fingerprint:stamp, probed:true,
             title:tags.title||null, artist:tags.artist||null, album:tags.album||null,
-            durationMs:durationMs(tags.durationMs), ids:sourceIds(tags.ids) });
+            durationMs:durationMs(tags.durationMs), ids:sourceIds({ ...tags.ids, ...(old?.fingerprint===stamp ? old.ids : {}) }) });
         } catch (err) { warn("Duplicate index probe failed:",rel,err.message); }
       }
     }
@@ -156,6 +156,7 @@ function createDuplicateIndex({ root, cacheFile, probe, refreshMs = 30000, warn 
     return chooseMatch((groups.get(songKey(target))||[]).filter(valid),target);
   }
   async function find(target) { await refresh(); return lookup(target); }
+  function get(relative) { const item = entries.get(relative); return item && valid(item) ? item : null; }
   function remember(relative,tags) {
     const full=absolute(relative);
     if(!full) return;
@@ -175,6 +176,6 @@ function createDuplicateIndex({ root, cacheFile, probe, refreshMs = 30000, warn 
     return [...groups.values()].map(g=>g.filter(valid)).filter(g=>g.length>1)
       .map(g=>({ title:g[0].title,artist:g[0].artist,items:g.map(({path,title,artist,album,durationMs})=>({path,title,artist,album,durationMs})) }));
   }
-  return { refresh, find, lookup, remember, invalidate, duplicates };
+  return { refresh, find, lookup, get, remember, invalidate, duplicates };
 }
 module.exports={ createDuplicateIndex, chooseMatch, compatible, songKey, sourceIds, durationMs, closeDuration, MODES };
