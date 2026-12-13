@@ -35,11 +35,15 @@ function conflictingId(a,b) {
   const x = sourceIds(a), y = sourceIds(b);
   return Object.keys(x).some(k => y[k] && x[k] !== y[k]);
 }
+function editionMarkers(album) {
+  return (normalize(album).match(/\b(live|remix(?:es|ed)?|acoustic|demo(?:s)?|karaoke|instrumental|remaster(?:ed)?|re-recorded|reprise)\b/g) || []).sort().join("|");
+}
 function compatible(candidate, target) {
   if (!songKey(target) || songKey(candidate) !== songKey(target)) return false;
   if (conflictingId(candidate.ids, target.ids) || !closeDuration(candidate.durationMs, target.durationMs)) return false;
   const a = normalize(candidate.album), b = normalize(target.album);
   if (target.preserveAlbum && (!a || a !== b)) return false;
+  if (!sameId(candidate.ids, target.ids) && editionMarkers(a) !== editionMarkers(b)) return false;
   if (a && b && a !== b && !sameId(candidate.ids, target.ids) &&
       !(durationMs(candidate.durationMs) && durationMs(target.durationMs))) return false;
   return true;
