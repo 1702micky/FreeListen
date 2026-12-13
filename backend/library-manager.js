@@ -4,6 +4,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const TRASH = ".freelisten-trash";
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const AUDIO = /\.(mp3|flac|opus|m4a)$/i;
 const PLAYLIST = /\.m3u8?$/i;
 const MAX_PLAYLIST = 2 * 1024 * 1024;
@@ -109,7 +110,7 @@ function createLibraryManager(directory) {
     return fs.readdirSync(folder, { withFileTypes: true })
       .filter(e => e.isDirectory() && /^[a-f0-9-]{36}$/.test(e.name))
       .map(e => {
-        try { const r = entry(e.name); return { ...r.info, remaining: r.parts.filter(p => p.exists).map(p => p.name) }; }
+        try { const r = entry(e.name); return { ...r.info, expiresAt: r.info.deletedAt + RETENTION_MS, remaining: r.parts.filter(p => p.exists).map(p => p.name) }; }
         catch (err) { return { id: e.name, error: "Unreadable trash entry: " + err.message }; }
       })
       .filter(e => e.error || e.remaining.length)
@@ -157,6 +158,15 @@ function createLibraryManager(directory) {
     for (const p of e.parts) if (p.exists) fs.unlinkSync(p.source);
     cleanEntry(e);
     return e.info;
+  }
+  function expireTrash(now = Date.now()) {
+    const removed = [], errors = [];
+    for (const item of listTrash()) {
+      if (item.error || !Number.isFinite(item.deletedAt) || item.deletedAt > now - RETENTION_MS) continue;
+      try { purge(item.id); removed.push(item.id); }
+      catch (err) { errors.push({ id: item.id, error: err.message }); }
+    }
+    return { removed, errors };
   }
   function playlistRelative(name) {
     if (typeof name !== "string" || !name.trim() || name !== name.trim() ||
@@ -209,8 +219,8 @@ function createLibraryManager(directory) {
     fs.linkSync(source, dest);
     try { fs.unlinkSync(source); } catch (err) { try { fs.unlinkSync(dest); } catch {} throw err; }
   }
-  return { moveToTrash, listTrash, restore, purge, listPlaylists, readPlaylist, savePlaylist, renamePlaylist,
+  return { moveToTrash, listTrash, restore, purge, expireTrash, listPlaylists, readPlaylist, savePlaylist, renamePlaylist,
     trashPlaylist: name => moveToTrash(playlistRelative(name), "playlist"),
     resolveAudio: rel => { if (!AUDIO.test(rel)) fail("Invalid audio path"); return file(rel); } };
 }
-module.exports = { createLibraryManager, TRASH };
+module.exports = { createLibraryManager, TRASH, RETENTION_MS };
