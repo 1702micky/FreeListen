@@ -91,9 +91,7 @@ history), **Library** (what is saved, with delete), and **Settings**.
 - **Library page**: a cover-art grid of what is saved, grouped into albums,
   with the artwork pulled back out of the files themselves. Click an album to
   see its tracks and move them individually to Trash.
-- Duplicate detection: re-downloading a track you already have is a no-op,
-  matched by sanitized title within that track's artist/album folder, so batch
-  downloads are safe to re-run.
+- **Duplicate detection (fork)**: Smart (default) maintains a persistent metadata index in `/config/duplicate-index.json` and reuses matching tracks across folders. It compares title and artist, and rejects conflicting known durations, recording identifiers and edition markers. Missing tags or ambiguous versions can prevent a match; this is not audio fingerprinting. Explicit album downloads preserve album membership. Standard checks the destination only; Disabled creates a new copy without overwriting existing audio. The Library's Possible duplicates view is read-only. Playlist preflight skips external enrichment for indexed matches; the worker rechecks paths when downloading. The first index scan may take time; later scans reuse metadata of unchanged files. The trash folder is excluded.
 - Automatic retry with backoff on the transient failures YouTube downloads
   occasionally hit.
 - Settings page for API keys and download quality.
