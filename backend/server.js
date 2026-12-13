@@ -34,6 +34,13 @@ function ensureDir(dir) {
 const SAVE_DIR = process.env.MUSIC_DIR || path.join(os.homedir(), "Downloads", "Music");
 ensureDir(SAVE_DIR);
 const libraryManager = createLibraryManager(SAVE_DIR);
+function expireLibraryTrash() {
+  try {
+    const { removed, errors } = libraryManager.expireTrash();
+    if (removed.length) console.log("Expired trash entries:", removed.length);
+    for (const error of errors) console.warn("Trash expiry failed:", error.id, error.error);
+  } catch (err) { console.warn("Trash expiry failed:", err.message); }
+}
 
 // Preferred playlist source: full playlists, no credentials. When unset or
 // unreachable, /api/playlist falls back to the embed page or the Web API.
@@ -1194,6 +1201,8 @@ async function attemptDownload(job, record) {
 // Only listen when started directly, so the test suite can require this file
 // for its pure helpers without a server appearing on a port.
 if (require.main === module) {
+  expireLibraryTrash();
+  setInterval(expireLibraryTrash, 60 * 60 * 1000).unref();
   app.listen(PORT, () => console.log(`Download backend listening on http://localhost:${PORT}`));
 }
 
