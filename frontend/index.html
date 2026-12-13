@@ -2274,7 +2274,7 @@
   }
   let duplicateGroups = [];
   function duplicateDetails(item) {
-    const duration = item.durationMs ? Math.floor(item.durationMs/60000) + ":" + String(Math.round(item.durationMs/1000)%60).padStart(2,"0") : "";
+    const duration = item.durationMs ? Math.floor(Math.round(item.durationMs/1000)/60) + ":" + String(Math.round(item.durationMs/1000)%60).padStart(2,"0") : "";
     return [item.album || "No album",item.format, duration, fmtSize(item.size),
       item.bitrate ? "~" + item.bitrate + " kbps" : ""].filter(Boolean).join(" · ");
   }
