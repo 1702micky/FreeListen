@@ -1146,9 +1146,8 @@ async function attemptDownload(job, record) {
   const { dir: destDir, baseName } = renderDestination(tags, trackNumber);
 
   const mode = job.duplicateMode;
-  async function checkExisting() {
+  function checkExisting() {
     if (mode === "disabled") return null;
-    if (mode === "smart") await duplicateIndex.refresh();
     // Prefer a valid destination match; then search other folders.
     const existing = findExistingDownload(destDir, baseName);
     if (existing) {
@@ -1164,7 +1163,8 @@ async function attemptDownload(job, record) {
     console.log("Skipped (already have it):", relative);
     finishActivity(record, "skipped", { filename: path.basename(relative), libraryPath: relative });
   }
-  const existing = await checkExisting();
+  if (mode === "smart") await duplicateIndex.refresh();
+  const existing = checkExisting();
   if (existing) { skip(existing); return; }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ytdl-"));
@@ -1225,7 +1225,8 @@ async function attemptDownload(job, record) {
     // a second "Title (2)".
     ensureDir(destDir);
     const metadata = mode === "smart" ? await probeMetadata(taggedPath) : null;
-    const landedMeanwhile = await checkExisting();
+    if (mode === "smart") await duplicateIndex.refresh();
+    const landedMeanwhile = checkExisting();
     if (landedMeanwhile) { skip(landedMeanwhile); return; }
     // Never overwrite an existing file, even when duplicate detection is disabled.
     let destPath, actualBaseName;
