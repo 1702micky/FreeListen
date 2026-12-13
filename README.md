@@ -87,10 +87,10 @@ history), **Library** (what is saved, with delete), and **Settings**.
 - **Toast notifications**: each download reports back in the bottom-left corner
   when it finishes, including *why* it failed, since downloads run in the
   background and you may well be on another page by then.
+- **Library management (fork)**: search tracks by title, artist or album; select displayed tracks or entire albums and move them to Trash. Files and associated lyrics are retained in `.freelisten-trash` under the music volume, with automatic permanent removal after 30 days (checked on startup and hourly). Restore refuses to overwrite an existing file. The Playlists tab edits, renames and trashes M3U files independently of audio. The automatic export filename, including its Spotify ID, is unchanged. Renamed or edited exports may be recreated/overwritten by a subsequent export under the original automatic filename. The playlist editor supports local relative audio paths only.
 - **Library page**: a cover-art grid of what is saved, grouped into albums,
   with the artwork pulled back out of the files themselves. Click an album to
-  see its tracks and delete them individually. Deleting also prunes any album
-  or artist folder left empty behind it.
+  see its tracks and move them individually to Trash.
 - Duplicate detection: re-downloading a track you already have is a no-op,
   matched by sanitized title within that track's artist/album folder, so batch
   downloads are safe to re-run.
