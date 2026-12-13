@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const { exportPlaylist, createCompletionTracker } = require("./playlist-export");
 const playlistCompletion = createCompletionTracker();
 const { createLibraryManager, TRASH } = require("./library-manager");
+const { createMergeManager } = require("./duplicate-merge");
 const { createDuplicateIndex, compatible, songKey, sourceIds, durationMs, MODES: DUPLICATE_MODES } = require("./duplicate-index");
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
@@ -36,8 +37,12 @@ function ensureDir(dir) {
 const SAVE_DIR = process.env.MUSIC_DIR || path.join(os.homedir(), "Downloads", "Music");
 ensureDir(SAVE_DIR);
 const libraryManager = createLibraryManager(SAVE_DIR);
+const mergeManager = createMergeManager(SAVE_DIR, libraryManager);
 function expireLibraryTrash() {
   try {
+    const merges = mergeManager.expire();
+    if (merges.removed.length) console.log("Expired duplicate merges:", merges.removed.length);
+    for (const error of merges.errors) console.warn("Merge expiry failed:", error.id, error.error);
     const { removed, errors } = libraryManager.expireTrash();
     if (removed.length) console.log("Expired trash entries:", removed.length);
     for (const error of errors) console.warn("Trash expiry failed:", error.id, error.error);
@@ -793,7 +798,18 @@ function trashAudio(rel) {
   return item;
 }
 app.get("/api/library/duplicates", async (req, res) => {
-  try { res.json({ groups: await duplicateIndex.duplicates() }); }
+  try {
+    const groups = await duplicateIndex.duplicates();
+    for (const group of groups) for (const item of group.items) {
+      const file = libraryManager.resolveAudio(item.path);
+      const indexed = duplicateIndex.get(item.path);
+      item.size = fs.statSync(file).size;
+      item.format = path.extname(file).slice(1).toUpperCase();
+      item.bitrate = item.durationMs ? Math.round(item.size * 8 / item.durationMs) : null;
+      item.ids = indexed?.ids || {};
+    }
+    res.json({ groups });
+  }
   catch (err) { res.status(500).json({ error: err.message || "Index scan failed" }); }
 });
 app.post("/api/library/matches", async (req, res) => {
@@ -809,7 +825,48 @@ app.post("/api/library/matches", async (req, res) => {
     }) });
   } catch (err) { res.status(400).json({ error: err.message || "Match lookup failed" }); }
 });
-app.get("/api/library/trash", (req, res) => libraryAction(res, () => ({ items: libraryManager.listTrash() })));
+function requireIdleLibrary() {
+  if (activeJobs || pending.length || activePlaylistExports.size) {
+    throw Object.assign(new Error("Wait for downloads and playlist exports to finish"), { status: 409 });
+  }
+}
+function validateMergeGroup(keep, remove) {
+  if (typeof keep !== "string" || !Array.isArray(remove) || !remove.length || remove.length > 100 ||
+      remove.some(p => typeof p !== "string" || p === keep) || new Set(remove).size !== remove.length) {
+    throw Object.assign(new Error("Select a keeper and distinct copies"), { status: 400 });
+  }
+  const reference = duplicateIndex.get(keep);
+  if (!reference || !songKey(reference)) throw Object.assign(new Error("Refresh the duplicates list; keeper changed"), { status: 409 });
+  for (const p of remove) {
+    const item = duplicateIndex.get(p);
+    if (!item || songKey(item) !== songKey(reference)) throw Object.assign(new Error("Files are no longer in the same duplicate group"), { status: 409 });
+  }
+  return remove.filter(p => !compatible(duplicateIndex.get(p), reference) ||
+    !compatible(reference, duplicateIndex.get(p)));
+}
+app.post("/api/library/duplicates/preview", (req, res) => libraryAction(res, () => {
+  requireIdleLibrary();
+  const { keep, remove } = req.body || {};
+  const warnings = validateMergeGroup(keep, remove);
+  return { ...mergeManager.preview(keep, remove), warnings };
+}));
+app.post("/api/library/duplicates/merge", (req, res) => libraryAction(res, () => {
+  requireIdleLibrary();
+  const { keep, remove, token, confirm } = req.body || {};
+  if (confirm !== true) throw Object.assign(new Error("Confirmation required"), { status: 400 });
+  validateMergeGroup(keep, remove);
+  try { return { merge: mergeManager.merge(keep, remove, token) }; }
+  finally { duplicateIndex.invalidate(); }
+}));
+app.post("/api/library/merges/:id/undo", (req, res) => libraryAction(res, () => {
+  requireIdleLibrary();
+  if (req.body?.confirm !== true) throw Object.assign(new Error("Confirmation required"), { status: 400 });
+  try { return { merge: mergeManager.undo(req.params.id) }; }
+  finally { duplicateIndex.invalidate(); }
+}));
+app.get("/api/library/trash", (req, res) => libraryAction(res, () => ({
+  items: libraryManager.listTrash(), merges: mergeManager.summaries()
+})));
 app.post("/api/library/trash/bulk", (req, res) => libraryAction(res, () => {
   const paths = req.body?.paths;
   if (!Array.isArray(paths) || !paths.length || paths.length > 500 || paths.some(p => typeof p !== "string")) {
