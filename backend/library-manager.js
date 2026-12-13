@@ -68,10 +68,11 @@ function createLibraryManager(directory) {
   function validPlaylistPath(rel) {
     return typeof rel === "string" && /^Playlists\/[^/\\]+$/i.test(rel) && rel.startsWith("Playlists/") && PLAYLIST.test(rel);
   }
-  function moveToTrash(rel, kind = "audio") {
+  function moveToTrash(rel, kind = "audio", options = {}) {
     if (kind === "audio" ? !AUDIO.test(rel) : !validPlaylistPath(rel)) fail("Not a supported library file");
     const source = file(rel);
-    const id = crypto.randomUUID();
+    const id = options.id || crypto.randomUUID();
+    if (!/^[a-f0-9-]{36}$/.test(id)) fail("Invalid trash ID");
     let lyric = null;
     if (kind === "audio") {
       const candidate = rel.replace(AUDIO, ".lrc");
@@ -85,7 +86,8 @@ function createLibraryManager(directory) {
     }
     const folder = path.join(trashRoot(true), id);
     fs.mkdirSync(folder, { mode: 0o700 });
-    const info = { id, kind, path: rel, lyric, deletedAt: Date.now(), size: fs.statSync(source).size };
+    const info = { id, kind, path: rel, lyric, deletedAt: Date.now(), size: fs.statSync(source).size,
+      ...(options.mergeId ? { mergeId: options.mergeId } : {}) };
     const manifest = path.join(folder, "entry.json");
     try {
       fs.writeFileSync(manifest, JSON.stringify(info), { flag: "wx", mode: 0o600 });
@@ -122,8 +124,9 @@ function createLibraryManager(directory) {
       fs.rmdirSync(e.folder);
     }
   }
-  function restore(id) {
+  function prepareRestore(id, mergeId) {
     const e = entry(id);
+    if (e.info.mergeId && e.info.mergeId !== mergeId) fail("Restore this file using Undo merge", 409);
     const parts = e.parts.filter(p => p.exists);
     if (!parts.length) fail("No files to restore", 404);
     for (const p of parts) {
@@ -134,6 +137,10 @@ function createLibraryManager(directory) {
         if (!s.isFile() || s.dev !== original.dev || s.ino !== original.ino) fail("Restore would overwrite an existing file: " + p.target, 409);
       }
     }
+    return { e, parts };
+  }
+  function restore(id, mergeId) {
+    const { e, parts } = prepareRestore(id, mergeId);
     const linked = [];
     try {
       for (const p of parts) {
@@ -153,8 +160,9 @@ function createLibraryManager(directory) {
     cleanEntry(e);
     return e.info;
   }
-  function purge(id) {
+  function purge(id, mergeId) {
     const e = entry(id);
+    if (e.info.mergeId && e.info.mergeId !== mergeId) fail("Merged files expire together after 30 days", 409);
     for (const p of e.parts) if (p.exists) fs.unlinkSync(p.source);
     cleanEntry(e);
     return e.info;
@@ -162,7 +170,7 @@ function createLibraryManager(directory) {
   function expireTrash(now = Date.now()) {
     const removed = [], errors = [];
     for (const item of listTrash()) {
-      if (item.error || !Number.isFinite(item.deletedAt) || item.deletedAt > now - RETENTION_MS) continue;
+      if (item.mergeId || item.error || !Number.isFinite(item.deletedAt) || item.deletedAt > now - RETENTION_MS) continue;
       try { purge(item.id); removed.push(item.id); }
       catch (err) { errors.push({ id: item.id, error: err.message }); }
     }
@@ -220,6 +228,8 @@ function createLibraryManager(directory) {
     try { fs.unlinkSync(source); } catch (err) { try { fs.unlinkSync(dest); } catch {} throw err; }
   }
   return { moveToTrash, listTrash, restore, purge, expireTrash, listPlaylists, readPlaylist, savePlaylist, renamePlaylist,
+    checkRestore: (id, mergeId) => prepareRestore(id, mergeId).e.info,
+    inspectTrash: id => entry(id).info,
     trashPlaylist: name => moveToTrash(playlistRelative(name), "playlist"),
     resolveAudio: rel => { if (!AUDIO.test(rel)) fail("Invalid audio path"); return file(rel); } };
 }
