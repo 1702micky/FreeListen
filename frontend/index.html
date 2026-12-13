@@ -572,6 +572,7 @@
         <div class="toolbar-actions">
           <button type="button" class="toolbar-btn" data-library-view="tracks" aria-pressed="true">Tracks</button>
           <button type="button" class="toolbar-btn" data-library-view="playlists" aria-pressed="false">Playlists</button>
+          <button type="button" class="toolbar-btn" data-library-view="duplicates" aria-pressed="false">Possible duplicates</button>
           <button type="button" class="toolbar-btn" data-library-view="trash" aria-pressed="false">Trash (30 days)</button>
         </div>
       </div>
@@ -618,6 +619,14 @@
             </select>
           </label>
           <p class="field-help">Only affects downloading one track at a time. Downloading a whole album always uses album folders. Saving as singles keeps one-off tracks searchable by song name in Navidrome/Jellyfin, instead of nested inside a one-track album.</p>
+          <label>Duplicate detection
+            <select id="setDuplicateMode">
+              <option value="smart">Smart — search the entire library</option>
+              <option value="standard">Standard — destination folder only</option>
+              <option value="disabled">Disabled — allow new copies</option>
+            </select>
+          </label>
+          <p class="field-help">Smart compares title, artist and available recording metadata across folders. Full album downloads preserve album membership. Disabled never overwrites existing files.</p>
           <label>Simultaneous downloads
             <input type="number" id="setConcurrency" min="1" max="5" step="1">
           </label>
@@ -943,6 +952,7 @@
   const setAudioFormat = document.getElementById("setAudioFormat");
   const setAudioQuality = document.getElementById("setAudioQuality");
   const setSingleFiling = document.getElementById("setSingleFiling");
+  const setDuplicateMode = document.getElementById("setDuplicateMode");
   const audioQualityField = document.getElementById("audioQualityField");
   const opusArtNote = document.getElementById("opusArtNote");
   const settingsSave = document.getElementById("settingsSave");
@@ -1006,6 +1016,7 @@
       markSecretField(setSpotifySecret, data.spotifyClientSecretSet);
       setAudioFormat.value = data.audioFormat || "mp3";
       setSingleFiling.value = data.singleFiling || "single";
+      setDuplicateMode.value = data.duplicateMode || "smart";
       setConcurrency.max = data.maxConcurrencyLimit || 5;
       setConcurrency.value = data.maxConcurrentDownloads || 1;
       setAlbumTemplate.value = data.albumTemplate || "";
@@ -1068,6 +1079,7 @@
         audioFormat: setAudioFormat.value,
         audioQuality: setAudioQuality.value,
         singleFiling: setSingleFiling.value,
+        duplicateMode: setDuplicateMode.value,
         maxConcurrentDownloads: Number(setConcurrency.value) || 1,
         albumTemplate: setAlbumTemplate.value,
         singleTemplate: setSingleTemplate.value,
@@ -1453,6 +1465,14 @@
     return `${artist} ${title} lyrics`;
   }
 
+  function recordingIdentity(rec) {
+    const id = typeof rec.id === "string" ? rec.id : "";
+    const sourceIds = {};
+    if (/^[A-Za-z0-9]{22}$/.test(id)) sourceIds.spotify = id;
+    if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) sourceIds.musicbrainz = id;
+    return { durationMs: rec.durationMs || rec.length || null, sourceIds };
+  }
+
   async function postDownload(body) {
     const resp = await api("/api/download", {
       method: "POST",
@@ -1516,7 +1536,7 @@
     const trackNumber = numericTrackNumber(release?.media?.[0]?.track?.[0]?.number);
     const coverArtUrl = artUrlForRelease(release);
     await runDownload(button, {
-      query: lyricsQueryFor(rec.title, artist), title: rec.title, artist, album, year, trackNumber, coverArtUrl
+      query: lyricsQueryFor(rec.title, artist), title: rec.title, artist, album, year, trackNumber, coverArtUrl, ...recordingIdentity(rec)
     });
   }
 
@@ -1612,6 +1632,7 @@
         const data = await res.json();
         if (data.album) rec.album = data.album;
         if (data.year) rec.year = data.year;
+        if (data.durationMs) rec.durationMs = data.durationMs;
       }
     } catch (err) {
       console.warn(`Track enrichment failed for "${rec.title}":`, err);
@@ -1640,6 +1661,7 @@
       album: rec.album, year: rec.year, genre: rec.genre,
       trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl,
       partOfAlbum: rec.partOfAlbum === true,
+      ...recordingIdentity(rec),
     });
   }
 
@@ -1741,6 +1763,8 @@
       const coverArtUrl = coverArtUrlForGroup(id) || coverArtUrlFor(release.id);
       tracks = (release.media || []).flatMap(m => m.tracks || []).map(t => ({
         title: t.title,
+        id: t.recording?.id,
+        durationMs: t.length || t.recording?.length || null,
         // Per-track credit matters on splits/compilations; fall back to the
         // album artist for a normal single-artist album.
         artist: artistName(t["artist-credit"] || release["artist-credit"] || group["artist-credit"]),
@@ -1870,7 +1894,7 @@
     }
     await runDownload(button, {
       query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist, album: rec.album, year: rec.year,
-      trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl
+      trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl, ...recordingIdentity(rec)
     });
   }
 
@@ -1885,15 +1909,29 @@
     const original = button.innerHTML;
     button.disabled = true;
     try {
+      // Resolve existing tracks in one request before expensive external metadata lookups.
+      // The download worker revalidates every match before reusing a file.
+      let matches = new Set();
+      try {
+        const resp = await api("/api/library/matches", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tracks: items.map(rec => ({
+            query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist,
+            album: rec.album, ...recordingIdentity(rec)
+          })) })
+        });
+        if (resp.ok) matches = new Set((await resp.json()).matches || []);
+      } catch (err) { console.warn("Library preflight unavailable:", err); }
       const tracks = [];
       for (const [i, rec] of items.entries()) {
         button.textContent = `Preparing ${i + 1}/${items.length}…`;
-        await enrichPlaylistTrack(rec);
+        if (!matches.has(i)) await enrichPlaylistTrack(rec);
         tracks.push({
           query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist,
           album: rec.album, year: rec.year, genre: rec.genre,
           trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl,
           partOfAlbum: rec.partOfAlbum === true,
+          ...recordingIdentity(rec),
         });
       }
       const resp = await api("/api/playlist/download", {
@@ -2215,6 +2253,7 @@
         librarySelected = new Set([...librarySelected].filter(p => existing.has(p)));
         filterLibrary();
       } else if (view === "trash") renderTrash(data.items || []);
+      else if (view === "duplicates") renderDuplicates(data.groups || []);
       else { playlistEditor = null; renderPlaylists(data.items || []); }
     } catch (err) {
       if (request !== libraryRequest) return;
@@ -2225,6 +2264,14 @@
   }
   function libraryButton(label, action, value) {
     return '<button type="button" class="toolbar-btn" data-library-action="' + action + '" data-value="' + esc(value) + '">' + esc(label) + '</button>';
+  }
+  function renderDuplicates(groups) {
+    librarySummary.textContent = groups.length + " possible duplicate groups";
+    libraryContainer.innerHTML = '<div class="library-notice">Same title and artist. Different albums, durations or versions may be intentional. No files are automatically deleted.</div>' +
+      (groups.length ? groups.map(group => '<div class="library-file-row"><div><strong>' + esc(group.artist + " — " + group.title) +
+      '</strong>' + group.items.map(item => '<div class="muted-small">' + esc(item.path) +
+      (item.durationMs ? " · " + Math.round(item.durationMs / 1000) + " s" : "") + '</div>').join("") + '</div></div>').join("") :
+      '<div class="empty-state">No possible duplicates found.</div>');
   }
   function renderTrash(items) {
     librarySummary.textContent = items.length + " trash entries";

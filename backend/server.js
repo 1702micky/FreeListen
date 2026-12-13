@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const { exportPlaylist, createCompletionTracker } = require("./playlist-export");
 const playlistCompletion = createCompletionTracker();
 const { createLibraryManager, TRASH } = require("./library-manager");
+const { createDuplicateIndex, compatible, songKey, sourceIds, durationMs, MODES: DUPLICATE_MODES } = require("./duplicate-index");
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
 const ffmpegPath = require("ffmpeg-static");
@@ -17,6 +18,7 @@ const app = express();
 // page in any tab could read those off a known host and port.
 // Large playlists can exceed the normal 100 KB JSON request limit.
 app.use("/api/playlist/download", express.json({ limit: "2mb" }));
+app.use("/api/library/matches", express.json({ limit: "2mb" }));
 app.use("/api/library/playlists", express.json({ limit: "4mb" }));
 app.use("/api/library/trash/bulk", express.json({ limit: "1mb" }));
 app.use(express.json());
@@ -137,6 +139,7 @@ function loadSettings() {
     audioFormat,
     audioQuality: typeof saved.audioQuality === "string" && saved.audioQuality
       ? saved.audioQuality : (process.env.AUDIO_QUALITY || DEFAULT_QUALITY[audioFormat]),
+    duplicateMode: DUPLICATE_MODES.includes(saved.duplicateMode) ? saved.duplicateMode : "smart",
     singleFiling: SINGLE_FILING_MODES.includes(saved.singleFiling) ? saved.singleFiling
       : SINGLE_FILING_MODES.includes(process.env.SINGLE_FILING) ? process.env.SINGLE_FILING : "single",
     authUsername: typeof saved.authUsername === "string" ? saved.authUsername : "",
@@ -322,6 +325,7 @@ app.get("/api/settings", (req, res) => {
     audioFormat: settings.audioFormat,
     audioQuality: settings.audioQuality,
     singleFiling: settings.singleFiling,
+    duplicateMode: settings.duplicateMode,
     spotifyClientIdSet: !!settings.spotifyClientId,
     spotifyClientSecretSet: !!settings.spotifyClientSecret,
     listenbrainzTokenSet: !!settings.listenbrainzToken,
@@ -364,6 +368,7 @@ app.post("/api/settings", (req, res) => {
     listenbrainzToken: nextSecret(body, "listenbrainzToken", settings.listenbrainzToken),
     audioFormat,
     audioQuality: qualityValid ? rawQuality : DEFAULT_QUALITY[audioFormat],
+    duplicateMode: DUPLICATE_MODES.includes(body.duplicateMode) ? body.duplicateMode : settings.duplicateMode,
     singleFiling: SINGLE_FILING_MODES.includes(body.singleFiling) ? body.singleFiling : settings.singleFiling,
     maxConcurrentDownloads: "maxConcurrentDownloads" in body
       ? clampConcurrency(body.maxConcurrentDownloads) : settings.maxConcurrentDownloads,
@@ -526,7 +531,10 @@ function probeMetadata(filePath) {
         const m = line.match(/^\s{2,}([A-Za-z][\w -]*?)\s{2,}:\s(.*)$/);
         if (m) tags[m[1].trim().toLowerCase()] = m[2].trim();
       }
+      const duration = (stderr || "").match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
       resolve({
+        durationMs: duration ? durationMs((Number(duration[1])*3600 + Number(duration[2])*60 + Number(duration[3]))*1000) : null,
+        ids: sourceIds({ musicbrainz: tags.musicbrainz_trackid || tags["musicbrainz track id"] }),
         title: tags.title || null,
         artist: tags.artist || null,
         album: tags.album || null,
@@ -549,6 +557,7 @@ function extractCoverArt(filePath) {
 
 // Cached by path and mtime, so a re-scan only re-probes changed files.
 const tagCache = new Map(); // absPath -> { mtimeMs, tags }
+const duplicateIndex = createDuplicateIndex({ root: SAVE_DIR, cacheFile: path.join(CONFIG_DIR, "duplicate-index.json"), probe: probeMetadata });
 const artCache = new Map(); // absPath -> { mtimeMs, buf } (buf null = no art)
 async function readAudioTags(filePath, mtimeMs) {
   const cached = tagCache.get(filePath);
@@ -780,8 +789,26 @@ function trashAudio(rel) {
   const item = libraryManager.moveToTrash(rel);
   tagCache.delete(resolved);
   artCache.delete(resolved);
+  duplicateIndex.invalidate(rel);
   return item;
 }
+app.get("/api/library/duplicates", async (req, res) => {
+  try { res.json({ groups: await duplicateIndex.duplicates() }); }
+  catch (err) { res.status(500).json({ error: err.message || "Index scan failed" }); }
+});
+app.post("/api/library/matches", async (req, res) => {
+  const tracks = req.body?.tracks;
+  if (!Array.isArray(tracks) || tracks.length > 2000) return res.status(400).json({ error: "Invalid tracks" });
+  if (settings.duplicateMode !== "smart") return res.json({ matches: [] });
+  try {
+    await duplicateIndex.refresh(true);
+    res.json({ matches: tracks.flatMap((track, i) => {
+      const job = parseDownload(track);
+      const match = duplicateIndex.lookup(job.identity);
+      return match ? [i] : [];
+    }) });
+  } catch (err) { res.status(400).json({ error: err.message || "Match lookup failed" }); }
+});
 app.get("/api/library/trash", (req, res) => libraryAction(res, () => ({ items: libraryManager.listTrash() })));
 app.post("/api/library/trash/bulk", (req, res) => libraryAction(res, () => {
   const paths = req.body?.paths;
@@ -795,7 +822,11 @@ app.post("/api/library/trash/bulk", (req, res) => libraryAction(res, () => {
   }
   return { moved, errors };
 }));
-app.post("/api/library/trash/:id/restore", (req, res) => libraryAction(res, () => ({ item: libraryManager.restore(req.params.id) })));
+app.post("/api/library/trash/:id/restore", (req, res) => libraryAction(res, () => {
+  const item = libraryManager.restore(req.params.id);
+  if (item.kind === "audio") duplicateIndex.invalidate(item.path);
+  return { item };
+}));
 app.post("/api/library/trash/:id/purge", (req, res) => libraryAction(res, () => {
   if (req.body?.confirm !== true) throw Object.assign(new Error("Confirmation required"), { status: 400 });
   return { item: libraryManager.purge(req.params.id) };
@@ -838,7 +869,7 @@ async function fetchPlaylistViaOfficialApi(playlistId) {
 
   const tracks = [];
   let next = `https://api.spotify.com/v1/playlists/${playlistId}/tracks`
-    + `?limit=100&fields=next,items(track(name,track_number,artists(name),album(name,release_date,images)))`;
+    + `?limit=100&fields=next,items(track(id,name,duration_ms,track_number,artists(name),album(name,release_date,images)))`;
   while (next && tracks.length < MAX_PLAYLIST_TRACKS) {
     const pageRes = await fetch(next, { headers });
     if (!pageRes.ok) throw new Error(`Spotify error (${pageRes.status})`);
@@ -849,6 +880,8 @@ async function fetchPlaylistViaOfficialApi(playlistId) {
       // Spotify lists images largest-first; index 1 is the 300px medium.
       const images = t.album?.images || [];
       tracks.push({
+        id: t.id || null,
+        durationMs: durationMs(t.duration_ms),
         title: t.name,
         artist: (t.artists || []).map(a => a.name).join(", "),
         album: t.album?.name || null,
@@ -949,7 +982,10 @@ function jobKey(tags, trackNumber) {
 const inFlight = new Map(); // jobKey -> activity record
 
 function enqueueDownload(job) {
-  const key = jobKey(job.tags, job.trackNumber);
+  const mode = job.duplicateMode;
+  const destinationKey = jobKey(job.tags, job.trackNumber);
+  const key = mode === "disabled" ? crypto.randomUUID() :
+    mode === "smart" ? JSON.stringify([destinationKey, songKey(job.identity), job.identity.ids, job.identity.durationMs, job.identity.preserveAlbum]) : destinationKey;
   const already = inFlight.get(key);
   if (already) return { record: already, duplicate: true };
 
@@ -996,7 +1032,10 @@ function parseDownload(body) {
     tags.trackNumber = String(trackNum);
   }
 
-  return { query, tags, coverArtUrl, trackNumber: asAlbumTrack ? trackNumber : null };
+  const identity = { title, artist, album: typeof album === "string" ? album : null,
+    durationMs: durationMs(body.durationMs), ids: sourceIds(body.sourceIds), preserveAlbum: partOfAlbum === true };
+  return { query, tags, coverArtUrl, trackNumber: asAlbumTrack ? trackNumber : null,
+    identity, duplicateMode: settings.duplicateMode };
 }
 
 app.post("/api/download", (req, res) => {
@@ -1106,12 +1145,27 @@ async function attemptDownload(job, record) {
 
   const { dir: destDir, baseName } = renderDestination(tags, trackNumber);
 
-  const existing = findExistingDownload(destDir, baseName);
-  if (existing) {
-    console.log(`Skipped (already have it): ${existing}`);
-    finishActivity(record, "skipped", { filename: existing, libraryPath: relKey(path.join(destDir, existing)) });
-    return;
+  const mode = job.duplicateMode;
+  function checkExisting() {
+    if (mode === "disabled") return null;
+    // Prefer a valid destination match; then search other folders.
+    const existing = findExistingDownload(destDir, baseName);
+    if (existing) {
+      const relative = relKey(path.join(destDir, existing));
+      if (resolveLibraryPath(relative)) {
+        const indexed = mode === "smart" ? duplicateIndex.get(relative) : null;
+        if (mode !== "smart" || !indexed || !songKey(indexed) || compatible(indexed, job.identity)) return relative;
+      }
+    }
+    return mode === "smart" ? duplicateIndex.lookup(job.identity)?.path || null : null;
   }
+  function skip(relative) {
+    console.log("Skipped (already have it):", relative);
+    finishActivity(record, "skipped", { filename: path.basename(relative), libraryPath: relative });
+  }
+  if (mode === "smart") await duplicateIndex.refresh();
+  const existing = checkExisting();
+  if (existing) { skip(existing); return; }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ytdl-"));
   const cleanup = () => fs.rm(tmpDir, { recursive: true, force: true }, () => {});
@@ -1170,21 +1224,28 @@ async function attemptDownload(job, record) {
     // match means it is the same track, so drop this copy rather than saving
     // a second "Title (2)".
     ensureDir(destDir);
-    const landedMeanwhile = findExistingDownload(destDir, baseName);
-    if (landedMeanwhile) {
-      console.log(`Skipped (saved by another job while downloading): ${landedMeanwhile}`);
-      finishActivity(record, "skipped", { filename: landedMeanwhile, libraryPath: relKey(path.join(destDir, landedMeanwhile)) });
-      return;
+    const metadata = mode === "smart" ? await probeMetadata(taggedPath) : null;
+    if (mode === "smart") await duplicateIndex.refresh();
+    const landedMeanwhile = checkExisting();
+    if (landedMeanwhile) { skip(landedMeanwhile); return; }
+    // Never overwrite an existing file, even when duplicate detection is disabled.
+    let destPath, actualBaseName;
+    for (let i=1; ; i++) {
+      actualBaseName = i === 1 ? baseName : baseName + " (" + i + ")";
+      destPath = path.join(destDir, actualBaseName + "." + format);
+      try { fs.copyFileSync(taggedPath, destPath, fs.constants.COPYFILE_EXCL); break; }
+      catch (err) { if (err.code !== "EEXIST") throw err; }
     }
-    const destPath = path.join(destDir, `${baseName}.${format}`);
-    fs.copyFileSync(taggedPath, destPath);
+    if (mode === "smart") duplicateIndex.remember(relKey(destPath), {
+      ...tags, durationMs: metadata?.durationMs, ids: job.identity.ids
+    }); else duplicateIndex.invalidate();
 
     // A .lrc sits next to the track; music servers pick it up by filename.
     if (lyrics && (lyricsMode === "lrc" || lyricsMode === "both")) {
       const lrcBody = lyrics.syncedLyrics || lyrics.plainLyrics;
       if (lrcBody) {
         try {
-          fs.writeFileSync(path.join(destDir, `${baseName}.lrc`), lrcBody, "utf8");
+          fs.writeFileSync(path.join(destDir, `${actualBaseName}.lrc`), lrcBody, "utf8");
         } catch (err) {
           console.warn(`Could not write .lrc for "${tags.title}":`, err.message || err);
         }
