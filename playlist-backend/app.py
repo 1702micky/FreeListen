@@ -56,6 +56,7 @@ def extract_track(item):
 
     return {
         "id": track.get("id"),
+        "durationMs": track.get("duration_ms") if isinstance(track.get("duration_ms"), int) else None,
         "title": track["name"],
         "artist": artist,
         "album": None,
@@ -77,6 +78,7 @@ def extract_full_track(t):
     elif isinstance(date, str):
         year = date[:4] or None
     return {
+        "durationMs": t.get("duration_ms") if isinstance(t.get("duration_ms"), int) else None,
         "album": album.get("name"),
         "year": str(year) if year else None,
     }
