@@ -372,6 +372,15 @@
   .toolbar-btn:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); filter: none; }
   .muted-small { color: var(--muted); font-size: 0.82rem; }
 
+  .library-tools .toolbar-actions { flex-wrap: wrap; margin-left: 0; }
+  .library-tools input { flex: 1 1 220px; min-width: 0; }
+  .library-tools [aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+  .library-check { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: .82rem; }
+  .library-check input, .album-track input { width: auto; flex: 0 0 auto; accent-color: var(--accent); }
+  .library-file-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px; border-bottom: 1px solid var(--border); }
+  .library-file-row > div:first-child { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+  .library-editor { width: 100%; min-height: 240px; padding: 10px; background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; font-family: monospace; resize: vertical; }
+  .library-notice { padding: 12px; color: var(--muted); }
   /* auto keeps the footer at the bottom of the viewport on a short page
      instead of floating directly under the search box. */
   footer.app-footer {
@@ -557,6 +566,21 @@
         <div class="toolbar-actions">
           <button type="button" class="toolbar-btn" id="expandAllBtn" hidden></button>
           <button type="button" class="toolbar-btn" id="refreshLibraryBtn">Refresh</button>
+        </div>
+      </div>
+      <div class="toolbar library-tools" id="libraryViews">
+        <div class="toolbar-actions">
+          <button type="button" class="toolbar-btn" data-library-view="tracks" aria-pressed="true">Tracks</button>
+          <button type="button" class="toolbar-btn" data-library-view="playlists" aria-pressed="false">Playlists</button>
+          <button type="button" class="toolbar-btn" data-library-view="trash" aria-pressed="false">Trash (30 days)</button>
+        </div>
+      </div>
+      <div class="toolbar library-tools" id="librarySelection">
+        <input id="librarySearch" type="search" placeholder="Search title, artist, album…" aria-label="Search library">
+        <div class="toolbar-actions">
+          <button type="button" class="toolbar-btn" id="librarySelectAll">Select results</button>
+          <button type="button" class="toolbar-btn" id="libraryClearSelection">Clear</button>
+          <button type="button" class="toolbar-btn" id="libraryTrashSelected" disabled>Move selected to trash (0)</button>
         </div>
       </div>
       <div id="libraryContainer"></div>
@@ -2080,6 +2104,92 @@
   const refreshLibraryBtn = document.getElementById("refreshLibraryBtn");
   const expandAllBtn = document.getElementById("expandAllBtn");
   refreshLibraryBtn.innerHTML = `${REFRESH_ICON} Refresh`;
+  const librarySearch = document.getElementById("librarySearch");
+  const librarySelection = document.getElementById("librarySelection");
+  const libraryTrashSelected = document.getElementById("libraryTrashSelected");
+  let libraryView = "tracks", libraryItems = [], libraryVisible = [], librarySelected = new Set(), libraryRequest = 0;
+  let libraryBusy = false, playlistEditor = null;
+
+  function normalizeLibrarySearch(value) {
+    return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  }
+  function filterLibrary() {
+    const words = normalizeLibrarySearch(librarySearch.value).trim().split(/\s+/).filter(Boolean);
+    libraryVisible = libraryItems.filter(t => {
+      const haystack = normalizeLibrarySearch([t.title, t.artist, t.album, t.filename, t.genre].join(" "));
+      return words.every(w => haystack.includes(w));
+    });
+    renderLibrary(libraryVisible);
+    if (words.length) { albumCards().forEach(card => setAlbumOpen(card, true)); syncExpandAllBtn(); }
+    updateLibrarySelection();
+  }
+  function updateLibrarySelection() {
+    for (const check of libraryContainer.querySelectorAll("[data-track-select]")) check.checked = librarySelected.has(check.dataset.trackSelect);
+    for (const card of albumCards()) {
+      const checks = [...card.querySelectorAll("[data-track-select]")], album = card.querySelector("[data-album-select]");
+      if (!album) continue;
+      const selected = checks.filter(check => check.checked).length;
+      album.checked = checks.length > 0 && selected === checks.length;
+      album.indeterminate = selected > 0 && selected < checks.length;
+    }
+    libraryTrashSelected.textContent = "Move selected to trash (" + librarySelected.size + ")";
+    libraryTrashSelected.disabled = libraryBusy || !librarySelected.size;
+  }
+  async function libraryApi(url, method = "GET", body) {
+    const res = await api(url, { method, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Request failed (" + res.status + ")");
+    return data;
+  }
+  async function withLibraryAction(fn) {
+    if (libraryBusy) return;
+    libraryBusy = true; updateLibrarySelection();
+    try { await fn(); } catch (err) { alert(err.message || String(err)); }
+    finally { libraryBusy = false; updateLibrarySelection(); }
+  }
+  async function moveSelectedToTrash(paths) {
+    if (!paths.length || !confirm("Move " + paths.length + " track(s) to trash? They can be restored for 30 days.")) return;
+    await withLibraryAction(async () => {
+      const errors = [], warnings = [];
+      let count = 0;
+      for (let i = 0; i < paths.length; i += 500) {
+        try {
+          const result = await libraryApi("/api/library/trash/bulk", "POST", { paths: paths.slice(i, i + 500) });
+          count += result.moved.length;
+          for (const item of result.moved) { librarySelected.delete(item.path); if (item.warning) warnings.push(item.warning); }
+          errors.push(...result.errors.map(e => e.path + ": " + e.error));
+        } catch (err) { errors.push(err.message); break; }
+      }
+      await refreshLibrary();
+      if (errors.length || warnings.length) alert("Moved " + count + " track(s).\n" + [...errors, ...warnings].join("\n"));
+      else showToast("completed", "Moved to trash", count + " track(s); restore within 30 days");
+    });
+  }
+  document.getElementById("libraryViews").addEventListener("click", e => {
+    const button = e.target.closest("[data-library-view]");
+    if (!button || libraryBusy || button.dataset.libraryView === libraryView) return;
+    if (playlistEditor && !confirm("Close the playlist editor? Unsaved edits will be lost.")) return;
+    libraryView = button.dataset.libraryView; playlistEditor = null; librarySelected.clear();
+    for (const b of document.querySelectorAll("[data-library-view]")) b.setAttribute("aria-pressed", String(b === button));
+    refreshLibrary();
+  });
+  librarySearch.addEventListener("input", () => { librarySelected.clear(); filterLibrary(); });
+  document.getElementById("librarySelectAll").addEventListener("click", () => {
+    librarySelected = new Set(libraryVisible.map(t => t.path)); updateLibrarySelection();
+  });
+  document.getElementById("libraryClearSelection").addEventListener("click", () => { librarySelected.clear(); updateLibrarySelection(); });
+  libraryTrashSelected.addEventListener("click", () => moveSelectedToTrash([...librarySelected]));
+  libraryContainer.addEventListener("change", e => {
+    const check = e.target;
+    if (check.matches("[data-track-select]")) {
+      if (check.checked) librarySelected.add(check.dataset.trackSelect); else librarySelected.delete(check.dataset.trackSelect);
+    } else if (check.matches("[data-album-select]")) {
+      for (const t of check.closest(".album-card").querySelectorAll("[data-track-select]")) {
+        if (check.checked) librarySelected.add(t.dataset.trackSelect); else librarySelected.delete(t.dataset.trackSelect);
+      }
+    } else return;
+    updateLibrarySelection();
+  });
 
   const EXPAND_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 13 12 18 17 13"/><polyline points="7 6 12 11 17 6"/></svg>';
   const COLLAPSE_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 11 12 6 7 11"/><polyline points="17 18 12 13 7 18"/></svg>';
@@ -2091,17 +2201,80 @@
   }
 
   async function refreshLibrary() {
+    const request = ++libraryRequest, view = libraryView;
+    librarySelection.hidden = view !== "tracks";
     librarySummary.textContent = "Loading…";
+    if (view !== "tracks") expandAllBtn.hidden = true;
     try {
-      const res = await api("/api/library");
-      if (!res.ok) throw new Error(res.status);
-      const data = await res.json();
-      renderLibrary(data.items || []);
+      const route = view === "tracks" ? "/api/library" : "/api/library/" + view;
+      const data = await libraryApi(route);
+      if (request !== libraryRequest || view !== libraryView) return;
+      if (view === "tracks") {
+        libraryItems = data.items || [];
+        const existing = new Set(libraryItems.map(t => t.path));
+        librarySelected = new Set([...librarySelected].filter(p => existing.has(p)));
+        filterLibrary();
+      } else if (view === "trash") renderTrash(data.items || []);
+      else { playlistEditor = null; renderPlaylists(data.items || []); }
     } catch (err) {
+      if (request !== libraryRequest) return;
       librarySummary.textContent = "";
-      libraryContainer.innerHTML = `<div class="empty-state">Could not reach the backend to load the library.</div>`;
+      libraryContainer.innerHTML = '<div class="empty-state">' + esc(err.message) + '</div>';
       expandAllBtn.hidden = true;
     }
+  }
+  function libraryButton(label, action, value) {
+    return '<button type="button" class="toolbar-btn" data-library-action="' + action + '" data-value="' + esc(value) + '">' + esc(label) + '</button>';
+  }
+  function renderTrash(items) {
+    librarySummary.textContent = items.length + " trash entries";
+    libraryContainer.innerHTML = '<div class="library-notice">Files are permanently removed after 30 days. Restore never overwrites an existing file.</div>' +
+      (items.length ? items.map(item => '<div class="library-file-row"><div><strong>' + esc(item.path || item.id) + '</strong><div class="muted-small">' +
+        esc(item.error || ("Expires: " + new Date(item.expiresAt).toLocaleString() + " · " + fmtSize(item.size))) +
+        '</div></div>' + (item.error ? '' : libraryButton("Restore", "restore", item.id) + libraryButton("Delete permanently", "purge", item.id)) + '</div>').join("") :
+        '<div class="empty-state">Trash is empty.</div>');
+  }
+  function renderPlaylists(items) {
+    librarySummary.textContent = items.length + " playlists";
+    libraryContainer.innerHTML = '<div class="library-notice">Edit, rename or trash M3U files. These actions do not delete audio tracks.</div>' +
+      (items.length ? items.map(item => '<div class="library-file-row"><div><strong>' + esc(item.name) + '</strong><div class="muted-small">' + fmtSize(item.size) +
+        '</div></div>' + libraryButton("Edit", "edit-playlist", item.name) + libraryButton("Rename", "rename-playlist", item.name) +
+        libraryButton("Trash", "trash-playlist", item.name) + '</div>').join("") : '<div class="empty-state">No M3U playlists yet.</div>');
+  }
+  function renderPlaylistEditor(item) {
+    playlistEditor = item;
+    libraryContainer.innerHTML = '<div class="library-file-row"><div><strong>' + esc(item.name) +
+      '</strong><div class="muted-small">One relative audio path per line. Reorder or remove lines to edit the playlist.</div></div>' +
+      libraryButton("Save", "save-playlist", item.name) + libraryButton("Cancel", "close-editor", "") + '</div><textarea class="library-editor" id="playlistText" aria-label="M3U contents"></textarea>';
+    document.getElementById("playlistText").value = item.content;
+  }
+  async function handleLibraryAction(button) {
+    const action = button.dataset.libraryAction, value = button.dataset.value;
+    await withLibraryAction(async () => {
+      const trash = "/api/library/trash/" + encodeURIComponent(value);
+      const playlist = "/api/library/playlists/" + encodeURIComponent(value);
+      if (action === "restore") { await libraryApi(trash + "/restore", "POST", {}); }
+      else if (action === "purge") {
+        if (!confirm("Permanently delete this file? This cannot be undone.")) return;
+        await libraryApi(trash + "/purge", "POST", { confirm: true });
+      } else if (action === "trash-playlist") {
+        if (!confirm("Move playlist to trash? Audio files will not be deleted.")) return;
+        await libraryApi(playlist, "DELETE");
+      } else if (action === "rename-playlist") {
+        let name = prompt("New playlist filename", value);
+        if (!name || name === value) return;
+        if (!/\.m3u8?$/i.test(name)) name += /\.m3u8$/i.test(value) ? ".m3u8" : ".m3u";
+        await libraryApi(playlist + "/rename", "POST", { name });
+      } else if (action === "edit-playlist") {
+        renderPlaylistEditor(await libraryApi(playlist)); return;
+      } else if (action === "save-playlist") {
+        const content = document.getElementById("playlistText").value;
+        await libraryApi(playlist, "PUT", { content, revision: playlistEditor.revision });
+      } else if (action === "close-editor") {
+        if (!confirm("Discard unsaved edits?")) return;
+      } else return;
+      playlistEditor = null; await refreshLibrary();
+    });
   }
 
   const LIBRARY_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
@@ -2110,12 +2283,12 @@
   function renderLibrary(items) {
     if (!items.length) {
       librarySummary.textContent = "";
-      libraryContainer.innerHTML = `<div class="empty-state">No downloads yet. Saved tracks will show up here.</div>`;
+      libraryContainer.innerHTML = `<div class="empty-state">${librarySearch.value.trim() ? "No matching tracks." : "No downloads yet. Saved tracks will show up here."}</div>`;
       expandAllBtn.hidden = true;
       return;
     }
     const totalBytes = items.reduce((sum, i) => sum + (i.size || 0), 0);
-    librarySummary.textContent = "";
+    librarySummary.textContent = items.length + " of " + libraryItems.length + " tracks";
 
     const stats = `
       <div class="stat-row">
@@ -2154,10 +2327,11 @@
         a.tracks.sort((x, y) => String(x.filename).localeCompare(String(y.filename), undefined, { numeric: true }));
         const trackRows = a.tracks.map(t => `
           <li class="album-track">
+            <input type="checkbox" data-track-select="${esc(t.path)}" aria-label="Select ${esc(t.title)}">
             <span class="album-track-title">${esc(t.title)}</span>
             <span class="album-track-size">${fmtSize(t.size)}</span>
             <button type="button" class="icon-btn" data-delete-file="${esc(t.path)}"
-                    data-delete-title="${esc(t.title)}" title="Delete">${TRASH_ICON}</button>
+                    data-delete-title="${esc(t.title)}" title="Move to trash">${TRASH_ICON}</button>
           </li>`).join("");
         const sub = [a.year, `${a.tracks.length} track${a.tracks.length === 1 ? "" : "s"}`, fmtSize(a.bytes)]
           .filter(Boolean).join(" · ");
@@ -2171,6 +2345,7 @@
               <div class="album-title" title="${esc(a.album)}">${esc(a.album)}</div>
               <div class="album-artist" title="${esc(a.artist)}">${esc(a.artist)}</div>
               <div class="album-sub">${esc(sub)}</div>
+              <label class="library-check"><input type="checkbox" data-album-select> Select displayed tracks</label>
             </div>
             <ul class="album-tracks" hidden>${trackRows}</ul>
           </div>`;
@@ -2181,20 +2356,7 @@
   }
 
   async function deleteLibraryItem(button) {
-    const filename = button.dataset.deleteFile;
-    const title = button.dataset.deleteTitle || filename;
-    if (!confirm(`Delete "${title}"? This can't be undone.`)) return;
-    button.disabled = true;
-    try {
-      const res = await api(`/api/library/${encodeURIComponent(filename)}`, { method: "DELETE" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `Delete failed (${res.status})`);
-      await refreshLibrary();
-    } catch (err) {
-      console.error(err);
-      alert("Could not delete the file.");
-      button.disabled = false;
-    }
+    await moveSelectedToTrash([button.dataset.deleteFile]);
   }
 
   function albumCards() {
@@ -2226,6 +2388,8 @@
   });
 
   libraryContainer.addEventListener("click", e => {
+    const action = e.target.closest("[data-library-action]");
+    if (action) { handleLibraryAction(action); return; }
     const delBtn = e.target.closest("[data-delete-file]");
     if (delBtn) { deleteLibraryItem(delBtn); return; }
 
@@ -2237,7 +2401,10 @@
     }
   });
 
-  refreshLibraryBtn.addEventListener("click", refreshLibrary);
+  refreshLibraryBtn.addEventListener("click", () => {
+    if (libraryBusy || (playlistEditor && !confirm("Discard unsaved edits?"))) return;
+    refreshLibrary();
+  });
 
   // ---------------- Account ----------------
   const whoami = document.getElementById("whoami");

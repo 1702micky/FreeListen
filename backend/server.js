@@ -5,6 +5,7 @@ const os = require("os");
 const crypto = require("crypto");
 const { exportPlaylist, createCompletionTracker } = require("./playlist-export");
 const playlistCompletion = createCompletionTracker();
+const { createLibraryManager, TRASH } = require("./library-manager");
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
 const ffmpegPath = require("ffmpeg-static");
@@ -16,6 +17,8 @@ const app = express();
 // page in any tab could read those off a known host and port.
 // Large playlists can exceed the normal 100 KB JSON request limit.
 app.use("/api/playlist/download", express.json({ limit: "2mb" }));
+app.use("/api/library/playlists", express.json({ limit: "4mb" }));
+app.use("/api/library/trash/bulk", express.json({ limit: "1mb" }));
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "..", "frontend")));
 
@@ -30,6 +33,14 @@ function ensureDir(dir) {
 
 const SAVE_DIR = process.env.MUSIC_DIR || path.join(os.homedir(), "Downloads", "Music");
 ensureDir(SAVE_DIR);
+const libraryManager = createLibraryManager(SAVE_DIR);
+function expireLibraryTrash() {
+  try {
+    const { removed, errors } = libraryManager.expireTrash();
+    if (removed.length) console.log("Expired trash entries:", removed.length);
+    for (const error of errors) console.warn("Trash expiry failed:", error.id, error.error);
+  } catch (err) { console.warn("Trash expiry failed:", err.message); }
+}
 
 // Preferred playlist source: full playlists, no credentials. When unset or
 // unreachable, /api/playlist falls back to the embed page or the Web API.
@@ -630,7 +641,8 @@ function renderDestination(tags, trackNumber) {
   // everything.
   const root = path.resolve(SAVE_DIR);
   const resolved = path.resolve(dir);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+  if ((resolved !== root && !resolved.startsWith(root + path.sep)) ||
+      path.relative(root, resolved).split(path.sep)[0].toLowerCase() === TRASH) {
     console.warn(`Refused a destination outside the library: ${dir}`);
     return { dir: path.join(SAVE_DIR, "Unknown Artist"), baseName };
   }
@@ -649,7 +661,7 @@ function walkAudioFiles(dir) {
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return results; }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) results = results.concat(walkAudioFiles(full));
+    if (entry.isDirectory() && entry.name !== TRASH) results = results.concat(walkAudioFiles(full));
     else if (entry.isFile() && AUDIO_EXT_RE.test(entry.name)) results.push(full);
   }
   return results;
@@ -730,11 +742,7 @@ app.get("/api/library", async (req, res) => {
 // Resolves a client-supplied relative path, or null if it escapes SAVE_DIR or
 // isn't audio. Every route taking a frontend path goes through this.
 function resolveLibraryPath(relpath) {
-  const resolved = path.resolve(path.join(SAVE_DIR, relpath || ""));
-  const root = path.resolve(SAVE_DIR);
-  if (resolved === root || !resolved.startsWith(root + path.sep)) return null;
-  if (!AUDIO_EXT_RE.test(resolved)) return null;
-  return resolved;
+  try { return libraryManager.resolveAudio(relpath); } catch { return null; }
 }
 
 // Cached by path and mtime, so scrolling the grid doesn't spawn an ffmpeg
@@ -759,31 +767,49 @@ app.get("/api/library/art/:relpath", async (req, res) => {
   }
 });
 
-// The frontend encodeURIComponent's the path, so Express decodes it back to
-// "Artist/Album/Title.ext" in one piece.
-app.delete("/api/library/:relpath", (req, res) => {
-  const resolved = resolveLibraryPath(req.params.relpath);
-  if (!resolved) {
-    return res.status(400).json({ error: "Not a valid library file" });
+// Library mutations use the authenticated API and never overwrite on restore.
+function libraryAction(res, callback) {
+  try { res.json(callback()); }
+  catch (err) {
+    console.error("Library action failed:", err.message);
+    res.status(err.status || 500).json({ error: err.message || "Library action failed" });
   }
-  if (!fs.existsSync(resolved)) {
-    return res.status(404).json({ error: "File not found" });
+}
+function trashAudio(rel) {
+  const resolved = libraryManager.resolveAudio(rel);
+  const item = libraryManager.moveToTrash(rel);
+  tagCache.delete(resolved);
+  artCache.delete(resolved);
+  return item;
+}
+app.get("/api/library/trash", (req, res) => libraryAction(res, () => ({ items: libraryManager.listTrash() })));
+app.post("/api/library/trash/bulk", (req, res) => libraryAction(res, () => {
+  const paths = req.body?.paths;
+  if (!Array.isArray(paths) || !paths.length || paths.length > 500 || paths.some(p => typeof p !== "string")) {
+    throw Object.assign(new Error("Select between 1 and 500 files"), { status: 400 });
   }
-  try {
-    fs.unlinkSync(resolved);
-    tagCache.delete(resolved);
-    artCache.delete(resolved);
-    // A .lrc written alongside the track would otherwise be orphaned, and
-    // would keep the folder non-empty so the prune below skipped it.
-    try { fs.unlinkSync(resolved.replace(AUDIO_EXT_RE, ".lrc")); } catch {}
-    cleanupEmptyDirs(path.dirname(resolved));
-    console.log(`Deleted: ${relKey(resolved)}`);
-    res.json({ ok: true });
-  } catch (err) {
-    console.error("Delete failed:", err.message || err);
-    res.status(500).json({ error: err.message || "Delete failed" });
+  const moved = [], errors = [];
+  for (const p of new Set(paths)) {
+    try { moved.push(trashAudio(p)); }
+    catch (err) { errors.push({ path: p, error: err.message }); }
   }
-});
+  return { moved, errors };
+}));
+app.post("/api/library/trash/:id/restore", (req, res) => libraryAction(res, () => ({ item: libraryManager.restore(req.params.id) })));
+app.post("/api/library/trash/:id/purge", (req, res) => libraryAction(res, () => {
+  if (req.body?.confirm !== true) throw Object.assign(new Error("Confirmation required"), { status: 400 });
+  return { item: libraryManager.purge(req.params.id) };
+}));
+app.get("/api/library/playlists", (req, res) => libraryAction(res, () => ({ items: libraryManager.listPlaylists() })));
+app.get("/api/library/playlists/:name", (req, res) => libraryAction(res, () => libraryManager.readPlaylist(req.params.name)));
+app.put("/api/library/playlists/:name", (req, res) => libraryAction(res, () => libraryManager.savePlaylist(req.params.name, req.body?.content, req.body?.revision)));
+app.post("/api/library/playlists/:name/rename", (req, res) => libraryAction(res, () => {
+  libraryManager.renamePlaylist(req.params.name, req.body?.name);
+  return { ok: true };
+}));
+app.delete("/api/library/playlists/:name", (req, res) => libraryAction(res, () => ({ item: libraryManager.trashPlaylist(req.params.name) })));
+// Keep the existing single-file API, but change its destructive operation to trash.
+app.delete("/api/library/:relpath", (req, res) => libraryAction(res, () => ({ ok: true, item: trashAudio(req.params.relpath) })));
 
 async function getSpotifyToken() {
   if (spotifyToken && Date.now() < spotifyToken.expiresAt) return spotifyToken.value;
@@ -1175,6 +1201,8 @@ async function attemptDownload(job, record) {
 // Only listen when started directly, so the test suite can require this file
 // for its pure helpers without a server appearing on a port.
 if (require.main === module) {
+  expireLibraryTrash();
+  setInterval(expireLibraryTrash, 60 * 60 * 1000).unref();
   app.listen(PORT, () => console.log(`Download backend listening on http://localhost:${PORT}`));
 }
 
