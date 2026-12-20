@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Search <a href="https://musicbrainz.org">MusicBrainz</a> or a public Spotify playlist,
+  Search <a href="https://musicbrainz.org">MusicBrainz</a> or a public Spotify playlist or album,
   and save tagged audio files straight into your music library.<br>
   Self-hosted, no accounts, no indexers to configure.
 </p>
@@ -43,8 +43,13 @@ history), **Library** (what is saved, with delete), and **Settings**.
 
 - Search **Songs**, **Albums**, or **Artists**, sorted by popularity or
   relevance. Narrow a search with `artist:name` syntax.
-- A **Playlists** tab: paste a public Spotify playlist link to list its tracks,
-  with per-track or "download all" buttons.
+- A **Spotify Links** tab: paste a public Spotify playlist or album link to
+  preview its tracks, with per-track and bulk download buttons. Pasting an
+  album link into the main search field also opens this tab. The selected
+  Spotify edition supplies the track list and order, not the audio; the app
+  uses the existing download source. Spotify albums keep one album folder
+  and retain each track’s performer. If Spotify returns a partial listing,
+  the app flags it instead of presenting it as the whole album.
 - Per-song **Download**: finds a lyrics-video version of the track, which
   avoids the sound effects, crowd noise, and intros that come with official
   music videos, downloads it, and tags it with title, artist, album, year,
@@ -222,9 +227,9 @@ Open the **Settings** page in the app to configure:
   reliable. ListenBrainz gates that endpoint against scrapers and can
   intermittently reject unauthenticated requests. Get a free one from your
   account at **listenbrainz.org/settings/**.
-- **Spotify Client ID and Secret**: only relevant if you are *not* running
-  `playlist-backend` and want to lift the 50-track cap on the fallback
-  embed-page method. Get these free at
+- **Spotify Client ID and Secret**: optional for Spotify albums when
+  the public listing is unavailable or may be incomplete, or for playlist
+  lookup without `playlist-backend`. Get these free at
   [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard).
   The Client Credentials flow is read-only and never tied to a user account.
 - **Simultaneous downloads**: 1 to 5, default 1. Each job runs yt-dlp and
