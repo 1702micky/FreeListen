@@ -50,6 +50,14 @@ history), **Library** (what is saved, with delete), and **Settings**.
   uses the existing download source. Spotify albums keep one album folder
   and retain each track’s performer. If Spotify returns a partial listing,
   the app flags it instead of presenting it as the whole album.
+- For a **Spotify album**, FreeListen checks the expected album folder and
+  separates existing, queued, and missing tracks. **Download missing** checks
+  the recording against its title, performer, and duration. It only queues a
+  confidently matched candidate; ambiguous candidates need an explicit
+  choice, and a missing match is left alone. It uses public metadata first,
+  not an audio fingerprint, so even a confident match is not a guarantee.
+  The check is per track and may take a while for larger albums. Existing
+  files are counted by destination and are not re-identified by ear.
 - Per-song **Download**: finds a lyrics-video version of the track, which
   avoids the sound effects, crowd noise, and intros that come with official
   music videos, downloads it, and tags it with title, artist, album, year,
@@ -89,6 +97,14 @@ history), **Library** (what is saved, with delete), and **Settings**.
   and everything waiting behind it in the order it will be worked through.
   Pressing download queues a track and returns immediately instead of making
   you wait, so queuing a 50-track album takes seconds.
+- Activity counters open separate lists for the live queue, completed
+  downloads, failures (including the reason), and tracks already in the
+  library. The latest 300 finished entries and unfinished work persist in
+  the `/config` volume. Safe pending work and waiting M3U exports resume in
+  order after restart. If the process stopped while writing to the library or
+  an M3U, Activity flags it for review instead of repeating a possible write.
+  Wait for downloads to finish before upgrading from a version that did not
+  persist its queue; that older in-memory history cannot be recovered.
 - **Toast notifications**: each download reports back in the bottom-left corner
   when it finishes, including *why* it failed, since downloads run in the
   background and you may well be on another page by then.

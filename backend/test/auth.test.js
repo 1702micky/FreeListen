@@ -72,6 +72,11 @@ test("before an account exists", async t => {
     }
   });
 
+  await t.test("recording lookup and album status still require authentication", async () => {
+    assert.equal((await post("/api/recording/matches", { title: "Test", artist: "Test" })).status, 403);
+    assert.equal((await post("/api/library/album-status", { tracks: [] })).status, 403);
+  });
+
   await t.test("downloads and deletes refuse too", async () => {
     assert.equal((await post("/api/download", { query: "x", title: "t", artist: "a" })).status, 403);
     assert.equal((await json("/api/library/a.mp3", { method: "DELETE" })).status, 403);

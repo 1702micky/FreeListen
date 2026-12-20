@@ -3,13 +3,14 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const crypto = require("crypto");
-const { exportPlaylist, createCompletionTracker } = require("./playlist-export");
-const playlistCompletion = createCompletionTracker();
+const { exportPlaylist } = require("./playlist-export");
+const { readQueue, writeQueue, isActive, retained } = require("./download-store");
 const { createLibraryManager, TRASH } = require("./library-manager");
 const { createMergeManager } = require("./duplicate-merge");
 const { createDuplicateIndex, compatible, songKey, sourceIds, durationMs, MODES: DUPLICATE_MODES } = require("./duplicate-index");
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
+const { createRecordingMatcher, recordingUrl: canonicalRecordingUrl } = require("./recording-matching");
 const ffmpegPath = require("ffmpeg-static");
 const { spotifyAlbumId, fetchSpotifyAlbum } = require("./spotify-album");
 
@@ -21,6 +22,7 @@ const app = express();
 // Large playlists can exceed the normal 100 KB JSON request limit.
 app.use("/api/playlist/download", express.json({ limit: "2mb" }));
 app.use("/api/library/matches", express.json({ limit: "2mb" }));
+app.use("/api/library/album-status", express.json({ limit: "1mb" }));
 app.use("/api/library/playlists", express.json({ limit: "4mb" }));
 app.use("/api/library/trash/bulk", express.json({ limit: "1mb" }));
 app.use(express.json());
@@ -57,6 +59,7 @@ const PLAYLIST_BACKEND_URL = process.env.PLAYLIST_BACKEND_URL || "";
 // Env vars seed the settings; anything saved through the UI then wins.
 const CONFIG_DIR = process.env.CONFIG_DIR || __dirname;
 const SETTINGS_FILE = path.join(CONFIG_DIR, "settings.json");
+const DOWNLOAD_STORE_FILE = path.join(CONFIG_DIR, "download-queue.json");
 
 // Ogg/Opus's muxer rejects an attached video stream, so Opus gets tags but
 // no artwork.
@@ -698,10 +701,11 @@ function cleanupEmptyDirs(dir) {
   }
 }
 
-// Queue plus history for the Activity page. A restart starts a fresh log.
+// Keep every unfinished item visible, plus a bounded persistent history.
 const MAX_ACTIVITY = 300;
 let activity = [];
 let nextActivityId = 1;
+let historyTruncated = false;
 
 function addActivity(entry) {
   const record = {
@@ -709,7 +713,6 @@ function addActivity(entry) {
     queuedAt: Date.now(), startedAt: null, finishedAt: null, error: null, ...entry,
   };
   activity.unshift(record);
-  if (activity.length > MAX_ACTIVITY) activity.length = MAX_ACTIVITY;
   return record;
 }
 
@@ -717,16 +720,27 @@ function finishActivity(record, status, extra = {}) {
   record.status = status;
   record.finishedAt = Date.now();
   Object.assign(record, extra);
-  playlistCompletion.finish(record);
+  queueJobs.delete(record.id);
+  saveQueueOrPause();
+  queueMicrotask(processPlaylistExports);
 }
 
 app.get("/api/activity", (req, res) => {
-  res.json({ items: activity, queued: pending.length, active: activeJobs });
+  res.json({ items: activity, queued: pending.length, active: activeJobs,
+    historyLimit: MAX_ACTIVITY, historyTruncated, queueStorageWarning: Boolean(queueStorageError) });
 });
 
 app.delete("/api/activity", (req, res) => {
-  // Finished entries only; dropping queued work would hide it.
-  activity = activity.filter(a => a.status === "queued" || a.status === "downloading");
+  // Do not touch unfinished work or private results needed by waiting M3Us.
+  const before = activity;
+  const wasTruncated = historyTruncated;
+  activity = activity.filter(isActive);
+  historyTruncated = false;
+  if (!saveQueueOrPause()) {
+    activity = before;
+    historyTruncated = wasTruncated;
+    return res.status(503).json({ error: "Could not save the cleared history. Try again when queue storage is available." });
+  }
   res.json({ ok: true });
 });
 
@@ -830,6 +844,38 @@ app.post("/api/library/matches", async (req, res) => {
     }) });
   } catch (err) { res.status(400).json({ error: err.message || "Match lookup failed" }); }
 });
+// Only count files in the exact album destination, not recordings found
+// elsewhere in the library. A matching filename does not verify its audio.
+app.post("/api/library/album-status", (req, res) => {
+  const tracks = req.body?.tracks;
+  if (!Array.isArray(tracks) || tracks.length < 1 || tracks.length > 500) {
+    return res.status(400).json({ error: "Expected 1–500 album tracks" });
+  }
+  try {
+    const active = activeDownloadsByDestination();
+    const ids = [];
+    const statuses = tracks.map(track => {
+      if (!track || !Number.isInteger(track.trackNumber) || track.trackNumber < 1 || track.trackNumber >= 1000) {
+        throw new Error("An album track number is required");
+      }
+      const job = parseDownload({ ...track, partOfAlbum: true });
+      if (!job.tags.album) throw new Error("An album title is required");
+      const { dir, baseName } = renderDestination(job.tags, job.trackNumber);
+      const file = findExistingDownload(dir, baseName);
+      if (file && resolveLibraryPath(relKey(path.join(dir, file)))) {
+        ids.push(null);
+        return "present";
+      }
+      const record = active.get(jobKey(job.tags, job.trackNumber));
+      ids.push(record?.id ?? null);
+      return record?.status || "missing";
+    });
+    res.json({ statuses, ids });
+  } catch (err) {
+    res.status(400).json({ error: err.message || "Album check failed" });
+  }
+});
+
 function requireIdleLibrary() {
   if (activeJobs || pending.length || activePlaylistExports.size) {
     throw Object.assign(new Error("Wait for downloads and playlist exports to finish"), { status: 409 });
@@ -1054,8 +1100,66 @@ function jobKey(tags, trackNumber) {
 // Queued or downloading now. The on-disk check in attemptDownload can't catch
 // these, since nothing is written yet.
 const inFlight = new Map(); // jobKey -> activity record
+const queueJobs = new Map(); // id -> { job, record, key, writeStarted }
+const activePlaylistExports = new Map(); // Spotify id -> { id, name, record, records, phase }
+let queueStorageError = null;
+let queueStorageTimer = null;
+let queueReadBlocked = false;
 
-function enqueueDownload(job) {
+function saveQueueOrPause() {
+  if (queueReadBlocked) return false; // Never replace an unreadable existing snapshot.
+  const keep = retained(activity, MAX_ACTIVITY);
+  const items = new Map(keep.items.map(record => [record.id, record]));
+  for (const task of queueJobs.values()) items.set(task.record.id, task.record);
+  for (const batch of activePlaylistExports.values()) {
+    items.set(batch.record.id, batch.record);
+    for (const record of batch.records) items.set(record.id, record);
+  }
+  try {
+    writeQueue(DOWNLOAD_STORE_FILE, {
+      version: 1, nextId: nextActivityId, historyTruncated: historyTruncated || keep.truncated,
+      visible: keep.items.map(record => record.id), records: [...items.values()],
+      jobs: [...queueJobs.values()].map(({ record, job, key, writeStarted }) =>
+        ({ id: record.id, job, key, writeStarted })),
+      exports: [...activePlaylistExports.values()].map(({ record, records, id, name, phase }) =>
+        ({ recordId: record.id, trackIds: records.map(item => item.id), id, name, phase })),
+    });
+    activity = keep.items;
+    historyTruncated ||= keep.truncated;
+    queueStorageError = null;
+    if (queueStorageTimer) clearTimeout(queueStorageTimer);
+    queueStorageTimer = null;
+    return true;
+  } catch (err) {
+    if (!queueStorageError) console.error("Download queue persistence paused:", err.code || err.message);
+    queueStorageError = err;
+    if (!queueStorageTimer) {
+      queueStorageTimer = setTimeout(() => {
+        queueStorageTimer = null;
+        if (!saveQueueOrPause()) return;
+        pumpQueue();
+        processPlaylistExports();
+      }, 5000);
+      queueStorageTimer.unref();
+    }
+    return false;
+  }
+}
+
+function activeDownloadsByDestination() {
+  const result = new Map();
+  for (const { job, record } of queueJobs.values()) {
+    const key = jobKey(job.tags, job.trackNumber);
+    if (!result.has(key) || record.status === "downloading") result.set(key, record);
+  }
+  return result;
+}
+
+function activeDownloadAt(destinationKey) {
+  return activeDownloadsByDestination().get(destinationKey) || null;
+}
+
+function stageDownload(job) {
   const mode = job.duplicateMode;
   const destinationKey = jobKey(job.tags, job.trackNumber);
   const key = mode === "disabled" ? crypto.randomUUID() :
@@ -1063,29 +1167,118 @@ function enqueueDownload(job) {
   const already = inFlight.get(key);
   if (already) return { record: already, duplicate: true };
 
-  const record = addActivity({
-    title: job.tags.title,
-    artist: job.tags.artist,
-    album: job.tags.album || null,
-  });
+  const record = addActivity({ title: job.tags.title, artist: job.tags.artist, album: job.tags.album || null });
+  const task = { job, record, key, writeStarted: false };
   inFlight.set(key, record);
-  pending.push({ job, record, key });
-  pumpQueue();
+  queueJobs.set(record.id, task);
+  pending.push(task);
   return { record, duplicate: false };
 }
 
+function undoStaging(prevPending, previewFirstId) {
+  for (const task of pending.splice(prevPending)) {
+    inFlight.delete(task.key);
+    queueJobs.delete(task.record.id);
+  }
+  activity = activity.filter(record => record.id < previewFirstId);
+  nextActivityId = previewFirstId;
+}
+
 function pumpQueue() {
-  while (activeJobs < clampConcurrency(settings.maxConcurrentDownloads) && pending.length) {
-    const { job, record, key } = pending.shift();
+  while (!queueStorageError && activeJobs < clampConcurrency(settings.maxConcurrentDownloads) && pending.length) {
+    const task = pending.shift();
+    const { job, record, key } = task;
+    record.status = "downloading";
+    record.startedAt = Date.now();
+    if (!saveQueueOrPause()) {
+      record.status = "queued";
+      record.startedAt = null;
+      pending.unshift(task);
+      break;
+    }
     activeJobs++;
     runDownloadJob(job, record)
       .catch(err => {
         console.error("Download job crashed:", err);
-        finishActivity(record, "failed", { error: downloadErrorText(err) });
+        if (isActive(record)) finishActivity(record, "failed", { error: downloadErrorText(err) });
       })
       .finally(() => { inFlight.delete(key); activeJobs--; pumpQueue(); });
   }
 }
+
+// A crash before this marker can safely retry an interrupted worker. Once
+// library I/O may have started, do not replay automatically: a file may
+// already exist (or its copy may have been interrupted).
+function markLibraryWrite(record) {
+  const task = queueJobs.get(record.id);
+  if (!task) throw new Error("Download queue record missing before library write");
+  task.writeStarted = true;
+  if (saveQueueOrPause()) return;
+  task.writeStarted = false;
+  throw Object.assign(new Error("Cannot save download state before writing to the library."), { code: "QUEUE_STORAGE" });
+}
+
+function restoreDownloadQueue() {
+  let snapshot;
+  try { snapshot = readQueue(DOWNLOAD_STORE_FILE); }
+  catch (err) {
+    console.error("Could not restore the FreeListen download queue. Its file was left untouched:", err.message);
+    queueReadBlocked = true;
+    queueStorageError = err;
+    return;
+  }
+  if (!snapshot) return;
+  nextActivityId = snapshot.nextId;
+  historyTruncated = Boolean(snapshot.historyTruncated);
+  const records = new Map(snapshot.records.map(record => [record.id, record]));
+  activity = snapshot.visible.map(id => records.get(id));
+  let changed = false;
+  function interrupt(record, error) {
+    Object.assign(record, { status: "failed", finishedAt: Date.now(), error });
+    if (!activity.includes(record)) activity.unshift(record);
+    changed = true;
+  }
+  for (const saved of snapshot.jobs) {
+    const record = records.get(saved.id);
+    const task = { record, job: saved.job, key: saved.key, writeStarted: saved.writeStarted === true };
+    if (record.status === "downloading" && task.writeStarted) {
+      interrupt(record, "Interrupted while saving to the library. Check the destination before retrying.");
+      continue;
+    }
+    if (record.status === "downloading") {
+      Object.assign(record, { status: "queued", startedAt: null, recovered: true });
+      changed = true;
+    }
+    inFlight.set(task.key, record);
+    queueJobs.set(record.id, task);
+    pending.push(task);
+  }
+  for (const saved of snapshot.exports) {
+    const record = records.get(saved.recordId);
+    if (saved.phase === "writing") {
+      interrupt(record, "Interrupted while writing the M3U. Check Library → Playlists before retrying.");
+      continue;
+    }
+    activePlaylistExports.set(saved.id, { id: saved.id, name: saved.name, record,
+      records: saved.trackIds.map(id => records.get(id)), phase: "waiting" });
+  }
+  if (changed) saveQueueOrPause();
+}
+
+const recordingMatcher = createRecordingMatcher({
+  getSource: () => settings.downloadSource,
+  execute: (target, flags, timeout) => ytDlp(target, flags, { env: ytDlpEnv, timeout }),
+});
+
+app.post("/api/recording/matches", async (req, res) => {
+  try {
+    res.json(await recordingMatcher.lookup(req.body));
+  } catch (error) {
+    if (error.status === 400 || error.status === 429) return res.status(error.status).json({ error: error.message });
+    console.error("Recording lookup unavailable:", error.shortMessage || error.name || "provider error");
+    res.status(502).json({ error: "Could not check recordings from the current source. Try again later." });
+  }
+});
 
 function parseDownload(body) {
   const { query, title, artist, album, albumArtist, year, genre, trackNumber, coverArtUrl, partOfAlbum } = body || {};
@@ -1111,7 +1304,9 @@ function parseDownload(body) {
 
   const identity = { title, artist, album: typeof album === "string" ? album : null,
     durationMs: durationMs(body.durationMs), ids: sourceIds(body.sourceIds), preserveAlbum: partOfAlbum === true };
-  return { query, tags, coverArtUrl, trackNumber: asAlbumTrack ? trackNumber : null,
+  const recordingUrl = body.recordingUrl == null ? null : canonicalRecordingUrl(body.recordingUrl);
+  if (body.recordingUrl != null && !recordingUrl) throw new Error("Invalid recording link");
+  return { query, tags, coverArtUrl, recordingUrl, trackNumber: asAlbumTrack ? trackNumber : null,
     identity, duplicateMode: settings.duplicateMode };
 }
 
@@ -1119,11 +1314,17 @@ app.post("/api/download", (req, res) => {
   let job;
   try { job = parseDownload(req.body); }
   catch (err) { return res.status(400).json({ error: err.message }); }
-  const { record, duplicate } = enqueueDownload(job);
+  const firstId = nextActivityId;
+  const prevPending = pending.length;
+  const { record, duplicate } = stageDownload(job);
+  if (queueStorageError || (!duplicate && !saveQueueOrPause())) {
+    undoStaging(prevPending, firstId);
+    return res.status(503).json({ error: "Download queue storage is unavailable. Nothing was added." });
+  }
+  pumpQueue();
   res.json({ ok: true, queued: !duplicate, duplicate, id: record.id, position: pending.length });
 });
 
-const activePlaylistExports = new Set();
 app.post("/api/playlist/download", (req, res) => {
   const { id, name, tracks } = req.body || {};
   if (typeof id !== "string" || !/^[A-Za-z0-9]{1,64}$/.test(id) ||
@@ -1134,30 +1335,46 @@ app.post("/api/playlist/download", (req, res) => {
   let jobs;
   try { jobs = tracks.map(parseDownload); }
   catch (err) { return res.status(400).json({ error: err.message }); }
-  activePlaylistExports.add(id);
-  const exportRecord = addActivity({ title: name, artist: "M3U playlist export" });
-  exportRecord.status = "downloading";
-  exportRecord.startedAt = Date.now();
-  // Promise.all retains the playlist order even when jobs finish out of order.
-  // Duplicate queued tracks share a record but still occupy their own positions.
-  Promise.resolve().then(() => Promise.all(jobs.map(job => {
-    const { record } = enqueueDownload(job);
-    return playlistCompletion.wait(record);
-  }))).then(records => {
-    const result = exportPlaylist(SAVE_DIR, { name, id, records });
-    finishActivity(exportRecord, result.missing ? "failed" : "completed", {
-      filename: result.filename,
-      ...(result.missing ? { error: `${result.missing} track(s) missing; partial playlist saved` } : {}),
-    });
-  }).catch(err => {
-    finishActivity(exportRecord, "failed", { error: err.message || String(err) });
-  }).finally(() => {
-    // Long queues may have evicted the export record from the Activity history.
-    activity = [exportRecord, ...activity.filter(item => item !== exportRecord)].slice(0, MAX_ACTIVITY);
+  const firstId = nextActivityId;
+  const prevPending = pending.length;
+  const record = addActivity({ title: name, artist: "M3U playlist export", status: "downloading", startedAt: Date.now() });
+  // Keep the exact Spotify order, including repeated positions sharing a job.
+  const records = jobs.map(job => stageDownload(job).record);
+  activePlaylistExports.set(id, { id, name, record, records, phase: "waiting" });
+  if (queueStorageError || !saveQueueOrPause()) {
     activePlaylistExports.delete(id);
-  });
-  res.json({ ok: true, count: jobs.length, id: exportRecord.id });
+    undoStaging(prevPending, firstId);
+    return res.status(503).json({ error: "Download queue storage is unavailable. Nothing was added." });
+  }
+  pumpQueue();
+  res.json({ ok: true, count: jobs.length, id: record.id });
 });
+
+function processPlaylistExports() {
+  if (queueStorageError) return;
+  for (const [id, batch] of activePlaylistExports) {
+    if (batch.phase !== "waiting" || batch.records.some(isActive)) continue;
+    batch.phase = "writing";
+    if (!saveQueueOrPause()) {
+      batch.phase = "waiting";
+      return;
+    }
+    const { name, records, record } = batch;
+    let status, extra;
+    try {
+      const result = exportPlaylist(SAVE_DIR, { name, id, records });
+      status = result.missing ? "failed" : "completed";
+      extra = { filename: result.filename, ...(result.missing ? { error: `${result.missing} track(s) missing; partial playlist saved` } : {}) };
+    } catch (err) {
+      status = "failed";
+      extra = { error: err.message || String(err) };
+    }
+    activity = [record, ...activity.filter(item => item !== record)];
+    activePlaylistExports.delete(id);
+    finishActivity(record, status, extra);
+    if (queueStorageError) return;
+  }
+}
 
 // Retried once: YouTube downloads fail transiently often enough to warrant it.
 // execa puts the exit code in message and the useful text in stderr, so a
@@ -1190,13 +1407,11 @@ function isPermanentFailure(err) {
 }
 
 async function runDownloadJob(job, record) {
-  record.status = "downloading";
-  record.startedAt = Date.now();
   try {
     await attemptDownload(job, record);
   } catch (err) {
     const message = downloadErrorText(err);
-    if (isPermanentFailure(err)) {
+    if (isPermanentFailure(err) || err.code === "QUEUE_STORAGE" || queueJobs.get(record.id)?.writeStarted) {
       console.error(`Failed ("${job.query}"):`, message);
       finishActivity(record, "failed", { error: message });
       return;
@@ -1261,7 +1476,9 @@ async function attemptDownload(job, record) {
     // bitrate, which ffmpeg tells apart by shape.
     if (format !== "flac" && quality) ytDlpOpts.audioQuality = quality;
     const prefix = SOURCE_SEARCH_PREFIX[settings.downloadSource] || SOURCE_SEARCH_PREFIX.youtube;
-    await ytDlp(`${prefix}1:${query}`, ytDlpOpts, { env: ytDlpEnv });
+    const selected = job.recordingUrl == null ? null : canonicalRecordingUrl(job.recordingUrl);
+    if (job.recordingUrl != null && !selected) throw new Error("Invalid recording link");
+    await ytDlp(selected || `${prefix}1:${query}`, ytDlpOpts, { env: ytDlpEnv });
 
     const produced = fs.readdirSync(tmpDir).find(f => f.toLowerCase().endsWith(`.${format}`));
     if (!produced) throw new Error(`Conversion did not produce a .${format} file`);
@@ -1306,6 +1523,7 @@ async function attemptDownload(job, record) {
     const landedMeanwhile = checkExisting();
     if (landedMeanwhile) { skip(landedMeanwhile); return; }
     // Never overwrite an existing file, even when duplicate detection is disabled.
+    markLibraryWrite(record);
     let destPath, actualBaseName;
     for (let i=1; ; i++) {
       actualBaseName = i === 1 ? baseName : baseName + " (" + i + ")";
@@ -1338,6 +1556,9 @@ async function attemptDownload(job, record) {
 
 // Only listen when started directly, so the test suite can require this file
 // for its pure helpers without a server appearing on a port.
+restoreDownloadQueue();
+queueMicrotask(() => { pumpQueue(); processPlaylistExports(); });
+
 if (require.main === module) {
   expireLibraryTrash();
   setInterval(expireLibraryTrash, 60 * 60 * 1000).unref();

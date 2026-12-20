@@ -9,6 +9,8 @@ backend/bin/
 
 # Local secrets and state - never commit these
 backend/settings.json
+backend/download-queue.json
+backend/.download-queue.json-*.tmp
 .env
 
 # Default local bind-mount targets from docker-compose.yml

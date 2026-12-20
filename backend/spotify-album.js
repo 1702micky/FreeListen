@@ -41,6 +41,8 @@ function collection({ album, albumArtist, year, coverArtUrl, items, truncated })
     if (!title) return [];
     return [{
       title, artist: text(item.artist) || albumArtist,
+      id: /^[A-Za-z0-9]{22}$/.test(item.id || "") ? item.id : null,
+      durationMs: Number.isSafeInteger(item.durationMs) && item.durationMs > 0 ? item.durationMs : null,
       album, albumArtist, year: /^\d{4}/.exec(year || "")?.[0] || null, coverArtUrl,
       // The public listing has no disc/track fields. Keep an unambiguous
       // sequence across discs, using the same numbering with either source.
@@ -62,7 +64,10 @@ function readAlbumEmbed(html, id) {
     album: text(album.name) || text(album.title),
     albumArtist: text(album.subtitle), year: text(album.releaseDate),
     coverArtUrl: cover(album.visualIdentity?.image),
-    items: album.trackList.slice(0, MAX_TRACKS).map(t => ({ title: t?.title, artist: t?.subtitle })),
+    items: album.trackList.slice(0, MAX_TRACKS).map(t => ({
+      title: t?.title, artist: t?.subtitle, durationMs: t?.duration,
+      id: /^spotify:track:([A-Za-z0-9]{22})$/.exec(t?.uri || "")?.[1],
+    })),
     // The embed does not reliably declare the total. Warn rather than claim
     // completeness at the same conservative threshold used for playlists.
     truncated: Number.isInteger(album.totalTracks)
@@ -111,7 +116,7 @@ async function fetchSpotifyAlbum(id, { getToken, request = fetch } = {}) {
       return collection({
         album: text(album.name), albumArtist: names(album.artists), year: text(album.release_date),
         coverArtUrl: cover(album.images),
-        items: items.map(t => ({ title: t?.name, artist: names(t?.artists) })),
+        items: items.map(t => ({ title: t?.name, artist: names(t?.artists), id: t?.id, durationMs: t?.duration_ms })),
         truncated: Boolean(page?.next) || (album.total_tracks || page?.total || 0) > items.length,
       });
     } catch (err) {

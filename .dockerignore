@@ -1,6 +1,8 @@
 backend/node_modules
 backend/bin
 backend/settings.json
+backend/download-queue.json
+backend/.download-queue.json-*.tmp
 playlist-backend/__pycache__
 playlist-backend/venv
 **/*.log

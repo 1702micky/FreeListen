@@ -211,6 +211,18 @@
     padding: 14px 20px; min-width: 130px; box-shadow: 0 1px 3px rgba(0,0,0,0.08);
     display: flex; flex-direction: column; gap: 3px;
   }
+  .album-tools[hidden] { display: none; }
+  .album-choice { margin: 8px 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .album-choice select { max-width: min(100%, 38ch); }
+  .album-track-state { font-size: .79rem; color: var(--muted); margin: 4px 0; }
+  button.stat-card { color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+  button.stat-card[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+  button.stat-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .activity-table-wrap { overflow-x: auto; }
+  .activity-error { display: block; max-width: 46ch; overflow-wrap: anywhere; color: var(--muted); margin-top: 4px; white-space: pre-line; font-size: .82rem; }
+  .activity-status { white-space: nowrap; font-weight: 600; }
+  .activity-filename { display: block; color: var(--muted); overflow-wrap: anywhere; font-size: .82rem; margin-top: 4px; }
   .stat-card .stat-value { font-size: 1.6rem; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: baseline; gap: 6px; }
   .stat-card .stat-value .icon { width: 15px; height: 15px; color: var(--accent); }
   .stat-card .stat-label { color: var(--muted); font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
@@ -501,7 +513,7 @@
     <section id="page-search" class="page active">
       <div class="page-header">
         <h1>Search</h1>
-        <p>Search songs, albums, and artists in the MusicBrainz database, or load a Spotify playlist.</p>
+        <p>Search songs, albums, and artists in MusicBrainz, or open a Spotify playlist or album.</p>
       </div>
 
       <div class="tabs" role="tablist">
@@ -531,13 +543,17 @@
           </select>
         </label>
       </div>
+      <div id="albumTools" class="toolbar album-tools" hidden>
+        <span id="albumStatus" class="muted-small" role="status"></span>
+        <button type="button" class="toolbar-btn" id="albumCheck">Refresh album status</button>
+      </div>
       <ul id="results" class="result-list"></ul>
       <!-- Shown automatically whenever the results list is empty (CSS
            :empty sibling rule), so there's no blank page before a search. -->
       <div id="searchEmpty" class="search-empty">
         <svg class="search-empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
         <h2>Find something to download</h2>
-        <p>Search the MusicBrainz database, or paste a Spotify playlist link.</p>
+        <p>Search MusicBrainz, or paste a Spotify playlist or album link.</p>
         <div class="search-empty-tips">
           <div><strong>Songs</strong>One track at a time, tagged and filed automatically</div>
           <div><strong>Albums</strong>A whole album in one go, in track order</div>
@@ -559,6 +575,7 @@
         <span class="muted-small" id="activitySummary"></span>
         <button type="button" class="toolbar-btn" id="clearActivityBtn">Clear history</button>
       </div>
+      <div class="stat-row" id="activityFilters" role="group" aria-label="Filter download activity"></div>
       <div id="activityContainer"></div>
     </section>
 
@@ -953,6 +970,9 @@
   const topNLabel = document.getElementById("topNLabel");
   const sortLabel = document.getElementById("sortLabel");
   const dlPlaylistAllBtn = document.getElementById("dlPlaylistAll");
+  const albumTools = document.getElementById("albumTools");
+  const albumStatusEl = document.getElementById("albumStatus");
+  const albumCheckBtn = document.getElementById("albumCheck");
   const setListenbrainz = document.getElementById("setListenbrainz");
   const setSpotifyId = document.getElementById("setSpotifyId");
   const setSpotifySecret = document.getElementById("setSpotifySecret");
@@ -1274,6 +1294,7 @@
     topNLabel.hidden = mode !== "artist";
     sortLabel.hidden = mode === "playlist";
     dlPlaylistAllBtn.hidden = true;
+    albumTools.hidden = true;
     // Re-run the current search in the new mode, if there is one.
     if (rerun && input.value.trim()) runSearch(input.value.trim(), false);
     else { list.innerHTML = ""; setStatus(""); }
@@ -1818,6 +1839,9 @@
   }
 
   list.addEventListener("click", e => {
+    const recordingButton = e.target.closest("[data-choose-album-recording]");
+    if (recordingButton) { chooseAlbumRecording(recordingButton); return; }
+
     const dlAlbumButton = e.target.closest("[data-dl-album]");
     if (dlAlbumButton) { downloadAlbum(dlAlbumButton); return; }
 
@@ -1860,6 +1884,7 @@
     setStatus(`Loading ${label}…`);
     list.innerHTML = "";
     dlPlaylistAllBtn.hidden = true;
+    albumTools.hidden = true;
 
     try {
       const endpoint = albumLink ? "/api/spotify/album" : "/api/playlist";
@@ -1871,7 +1896,8 @@
       const tracks = Array.isArray(data.tracks) ? data.tracks : [];
       const playlistId = !albumLink && url.match(/playlist[/:]([a-zA-Z0-9]+)/)?.[1];
       current = { items: tracks, count: tracks.length, mode: "playlist", popularityFailed: false,
-        albumLink, playlistId, playlistName: data.name || "Playlist", playlistTruncated: !!data.truncated };
+        albumLink, playlistId, playlistName: data.name || "Playlist", playlistTruncated: !!data.truncated,
+        albumBusy: false, albumChecked: false, albumMessage: "" };
       if (!tracks.length) {
         setStatus(`No tracks found in that ${label}.`);
         return;
@@ -1880,17 +1906,238 @@
         ? ` (only ${tracks.length} tracks available; the listing may be incomplete)`
         : "";
       setStatus(`"${data.name || (albumLink ? "Album" : "Playlist")}" · ${tracks.length} tracks${note}`);
+      if (albumLink) {
+        const view = current;
+        await withAlbumWork(view, epoch, () => checkAlbumFiles(view, epoch));
+        return;
+      }
       list.innerHTML = tracks.map(playlistTrackRow).join("");
       dlPlaylistAllBtn.disabled = false;
       dlPlaylistAllBtn.hidden = false;
-      dlPlaylistAllBtn.innerHTML = albumLink
-        ? `${DOWNLOAD_ICON} ${data.truncated ? "Download listed tracks" : "Download album"} (${tracks.length})`
-        : `${DOWNLOAD_ICON} Download all ${tracks.length} tracks${data.truncated ? "" : " + M3U"}`;
+      dlPlaylistAllBtn.innerHTML = `${DOWNLOAD_ICON} Download all ${tracks.length} tracks${data.truncated ? "" : " + M3U"}`;
     } catch (err) {
       if (epoch === searchEpoch) setStatus(err.message || "Something went wrong.", true);
     } finally {
       if (epoch === searchEpoch) btn.disabled = false;
     }
+  }
+
+  function albumIsCurrent(view, epoch) {
+    return current === view && epoch === searchEpoch && mode === "playlist" && view.albumLink;
+  }
+
+  function albumPayload(rec, recordingUrl) {
+    return {
+      query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist,
+      album: rec.album, albumArtist: rec.albumArtist, year: rec.year, coverArtUrl: rec.coverArtUrl,
+      trackNumber: rec.trackNumber, partOfAlbum: true,
+      ...recordingIdentity(rec),
+      ...(recordingUrl ? { recordingUrl } : {}),
+    };
+  }
+
+  function renderSpotifyAlbum(view, epoch) {
+    if (!albumIsCurrent(view, epoch)) return;
+    const present = view.items.filter(t => t.albumFile === "present").length;
+    const pending = view.items.filter(t => t.albumFile === "queued" || t.albumFile === "downloading").length;
+    const review = view.items.filter(t => t.matchState === "review" && t.albumFile === "missing").length;
+    const notFound = view.items.filter(t => t.matchState === "not_found" && t.albumFile === "missing").length;
+    const errors = view.items.filter(t => t.matchState === "error" && t.albumFile === "missing").length;
+    const missing = view.items.filter(t => t.albumFile === "missing").length;
+    const label = view.albumChecked ? [
+      `${present}/${view.items.length} in album folder`, `${missing} missing`,
+      pending && `${pending} queued or downloading`, review && `${review} to review`,
+      notFound && `${notFound} not found`, errors && `${errors} errors`,
+      view.playlistTruncated && "List may be incomplete",
+    ].filter(Boolean).join(" · ") : "Album files not checked";
+    const note = [label, view.albumMessage].filter(Boolean).join(" · ");
+    if (albumStatusEl.textContent !== note) albumStatusEl.textContent = note;
+    const targetCount = view.items.filter(t => t.albumFile === "missing" && t.matchState !== "review").length;
+    albumTools.hidden = false;
+    albumCheckBtn.disabled = view.albumBusy;
+    dlPlaylistAllBtn.hidden = false;
+    dlPlaylistAllBtn.disabled = view.albumBusy || !view.albumChecked || !targetCount;
+    dlPlaylistAllBtn.innerHTML = `${DOWNLOAD_ICON} Download missing (${targetCount})`;
+    const focused = document.activeElement;
+    const focusIndex = focused?.id?.match(/^album-candidates-(\d+)$/)?.[1];
+    const focusValue = focusIndex != null ? focused.value : null;
+    const newRows = view.items.map(playlistTrackRow).join("");
+    if (view.lastAlbumRows !== newRows) {
+      // Preserve the user's explicit alternative selection if polling refreshes
+      // another row while this recording is under review.
+      const choices = [...list.querySelectorAll(".album-choice select")].map(el => [el.id, el.value]);
+      list.innerHTML = newRows;
+      view.lastAlbumRows = newRows;
+      for (const [id, value] of choices) {
+        const el = document.getElementById(id);
+        if (el && [...el.options].some(o => o.value === value)) el.value = value;
+      }
+      if (focusIndex != null && focusValue != null) document.getElementById(`album-candidates-${focusIndex}`)?.focus();
+    }
+  }
+
+  async function checkAlbumFiles(view, epoch) {
+    view.albumMessage = "Checking the library…";
+    renderSpotifyAlbum(view, epoch);
+    const res = await api("/api/library/album-status", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tracks: view.items.map(rec => albumPayload(rec)) }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!albumIsCurrent(view, epoch)) return false;
+    if (!res.ok || !Array.isArray(data.statuses) || data.statuses.length !== view.items.length ||
+        data.statuses.some(status => !["present", "missing", "queued", "downloading"].includes(status))) {
+      view.albumChecked = false;
+      throw new Error(data.error || "Could not check the album folder.");
+    }
+    view.items.forEach((rec, i) => {
+      // A chosen job can finish during the request. The Activity poll reconciles
+      // it independently; don't demote it on an old missing result.
+      const status = data.statuses[i];
+      rec.albumFile = status === "missing" && rec.queuedId ? (rec.albumFile || "queued") : status;
+      if (status === "present") rec.queuedId = null;
+      if (status === "queued" || status === "downloading") rec.queuedId = data.ids?.[i] || rec.queuedId;
+    });
+    view.albumChecked = true;
+    view.albumMessage = "";
+    return true;
+  }
+
+  async function withAlbumWork(view, epoch, fn) {
+    if (!albumIsCurrent(view, epoch) || view.albumBusy) return;
+    view.albumBusy = true;
+    view.albumMessage = "";
+    renderSpotifyAlbum(view, epoch);
+    try { await fn(); }
+    catch (err) { if (albumIsCurrent(view, epoch)) view.albumMessage = err.message || "Album check failed."; }
+    finally {
+      view.albumBusy = false;
+      renderSpotifyAlbum(view, epoch);
+      if (albumIsCurrent(view, epoch)) refreshActivitySoon();
+    }
+  }
+
+  albumCheckBtn.addEventListener("click", () => {
+    const view = current;
+    const epoch = searchEpoch;
+    withAlbumWork(view, epoch, () => checkAlbumFiles(view, epoch));
+  });
+
+  async function matchAndQueueAlbumTrack(view, epoch, rec, manual) {
+    if (!albumIsCurrent(view, epoch) || rec.albumFile !== "missing") return false;
+    try {
+      let choice = manual;
+      if (!choice) {
+        const res = await api("/api/recording/matches", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: rec.title, artist: rec.artist, durationMs: rec.durationMs }),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (!albumIsCurrent(view, epoch)) return false;
+        if (!res.ok) throw new Error(result.error || `Recording search failed (${res.status})`);
+        if (result.status === "matched" && result.selected?.url) choice = result.selected;
+        else {
+          rec.alternatives = (Array.isArray(result.alternatives) ? result.alternatives : [])
+            .filter(r => typeof r?.url === "string" && typeof r.title === "string").slice(0, 6);
+          rec.matchState = rec.alternatives.length ? "review" : "not_found";
+          rec.matchError = null;
+          return false;
+        }
+      }
+      if (!albumIsCurrent(view, epoch)) return false;
+      // Do not fall back to a general search after a weak match.
+      const queued = await postDownload(albumPayload(rec, choice.url));
+      rec.queuedId = queued.id || null;
+      rec.albumFile = "queued";
+      rec.matchState = null;
+      rec.alternatives = [];
+      rec.matchError = null;
+      return true;
+    } catch (err) {
+      rec.matchState = manual && rec.alternatives?.length ? "review" : "error";
+      rec.matchError = err.message || "Could not verify or queue this recording.";
+      return false;
+    }
+  }
+
+  function chooseAlbumRecording(button) {
+    const view = current;
+    const epoch = searchEpoch;
+    if (!albumIsCurrent(view, epoch)) return;
+    const idx = Number(button.dataset.chooseAlbumRecording);
+    const rec = view.items[idx];
+    const select = document.getElementById(`album-candidates-${idx}`);
+    const value = select?.value;
+    if (!rec || !/^\d+$/.test(value || "") || !rec.alternatives?.[Number(value)]) {
+      if (select) select.reportValidity();
+      return;
+    }
+    const selected = rec.alternatives[Number(value)];
+    withAlbumWork(view, epoch, async () => {
+      await matchAndQueueAlbumTrack(view, epoch, rec, selected);
+    });
+  }
+
+  function queueMissingSpotifyTracks(view, epoch) {
+    withAlbumWork(view, epoch, async () => {
+      if (!await checkAlbumFiles(view, epoch)) return;
+      const tracks = view.items.filter(t => t.albumFile === "missing" && t.matchState !== "review");
+      let queued = 0;
+      for (const [i, rec] of tracks.entries()) {
+        if (!albumIsCurrent(view, epoch)) return;
+        view.albumMessage = `Checking recording ${i + 1}/${tracks.length}…`;
+        renderSpotifyAlbum(view, epoch);
+        if (await matchAndQueueAlbumTrack(view, epoch, rec)) queued++;
+      }
+      view.albumMessage = tracks.length ? `${queued} queued in this pass` : "Nothing new to queue.";
+    });
+  }
+
+  function reconcileAlbumActivity(items) {
+    const view = current;
+    const epoch = searchEpoch;
+    if (!albumIsCurrent(view, epoch) || view.albumBusy) return;
+    const records = new Map(items.map(item => [String(item.id), item]));
+    let changed = false;
+    for (const rec of view.items) {
+      if (!rec.queuedId) continue;
+      const item = records.get(String(rec.queuedId));
+      if (!item) continue;
+      if (item.status === "completed" || item.status === "skipped" || item.status === "failed") {
+        rec.queuedId = null;
+        if (item.status === "failed") {
+          rec.albumFile = "missing";
+          rec.matchState = "error";
+          rec.matchError = item.error || "Download failed. See Activity.";
+        } else rec.albumFile = "present";
+        changed = true;
+      } else if (item.status === "downloading" && rec.albumFile !== "downloading") {
+        rec.albumFile = "downloading";
+        changed = true;
+      }
+    }
+    if (changed) renderSpotifyAlbum(view, epoch);
+  }
+
+  function albumTrackDetails(rec, idx) {
+    const state = rec.albumFile === "present" ? "In album folder"
+      : rec.albumFile === "queued" ? "Queued"
+      : rec.albumFile === "downloading" ? "Downloading"
+      : rec.matchState === "review" ? (rec.matchError || "Recording needs your choice. Nothing queued.")
+      : rec.matchState === "not_found" ? "No suitable recording found."
+      : rec.matchState === "error" ? (rec.matchError || "Check failed.")
+      : rec.albumFile === "missing" ? "Missing" : "Checking album folder…";
+    const candidates = rec.albumFile === "missing" && rec.matchState === "review" && rec.alternatives?.length
+      ? `<div class="album-choice"><label class="sr-only" for="album-candidates-${idx}">Choose a recording for ${esc(rec.title)}</label>
+          <select id="album-candidates-${idx}" required ${current.albumBusy ? "disabled" : ""}>
+            <option value="">Choose a recording…</option>
+            ${rec.alternatives.map((c, i) => `<option value="${i}">${esc([c.title, c.artist,
+              Number.isFinite(c.durationMs) && c.durationMs > 0 ? fmtElapsed(0, c.durationMs) : null,
+              c.reason].filter(Boolean).join(" · "))}</option>`).join("")}
+          </select>
+          <button type="button" class="toolbar-btn" data-choose-album-recording="${idx}" ${current.albumBusy ? "disabled" : ""}>Queue selected recording</button></div>`
+      : "";
+    return `<p class="album-track-state">${esc(state)}</p>${candidates}`;
   }
 
   function playlistTrackRow(rec, idx) {
@@ -1902,10 +2149,14 @@
           <div class="title">${esc(rec.title)}</div>
           <div class="artist">${esc(rec.artist)}</div>
           <div class="meta">${meta.map(m => `<span>${m}</span>`).join("")}</div>
+          ${current.albumLink ? albumTrackDetails(rec, idx) : ""}
         </div>
         <div class="side">
           <div class="btn-row">
-            <button type="button" class="dl-btn" data-dl-playlist="${idx}">${DOWNLOAD_ICON} Download</button>
+            <button type="button" class="dl-btn" data-dl-playlist="${idx}"
+              ${current.albumLink && (current.albumBusy || rec.albumFile !== "missing") ? "disabled" : ""}>
+              ${DOWNLOAD_ICON} ${current.albumLink ? "Find &amp; download" : "Download"}
+            </button>
           </div>
         </div>
       </li>`;
@@ -1914,6 +2165,13 @@
   async function downloadPlaylistTrack(button) {
     const rec = current.items[Number(button.dataset.dlPlaylist)];
     if (!rec) return;
+    if (current.albumLink) {
+      const view = current;
+      const epoch = searchEpoch;
+      return withAlbumWork(view, epoch, async () => {
+        await matchAndQueueAlbumTrack(view, epoch, rec, null);
+      });
+    }
     if (rec.id && !rec.album) {
       // Feedback for the 2 to 5 second lookup below, so the button isn't
       // silent until runDownload takes over.
@@ -1933,7 +2191,7 @@
 
   async function downloadPlaylistAll(button) {
     if (button.hidden || current.mode !== "playlist" || !current.items.length) return;
-    if (current.albumLink) return downloadTracksBulk(button, current.items, rec => rec.artist);
+    if (current.albumLink) return queueMissingSpotifyTracks(current, searchEpoch);
     const { items, playlistId, playlistName, playlistTruncated } = current;
     if (playlistTruncated || !playlistId) {
       // Do not export a misleadingly complete playlist from a truncated source.
@@ -1999,7 +2257,15 @@
   // ---------------- Activity page ----------------
   const activityContainer = document.getElementById("activityContainer");
   const activitySummary = document.getElementById("activitySummary");
+  const activityFilters = document.getElementById("activityFilters");
   const clearActivityBtn = document.getElementById("clearActivityBtn");
+  let activityFilter = "queue";
+  let activityFilterChosen = false;
+  let activityItems = [];
+  let activityVersion = 0;
+  let activityHistoryNote = "";
+  let activityClearing = false;
+  let activityRendered = null;
   const activeBadge = document.getElementById("activeBadge");
   clearActivityBtn.innerHTML = `${TRASH_ICON} Clear history`;
 
@@ -2016,18 +2282,26 @@
     return `${Math.floor(secs / 60)}m ${secs % 60}s`;
   }
 
-  function statCard(iconSvg, value, label) {
-    return `<div class="stat-card"><div class="stat-value">${iconSvg}${value}</div><div class="stat-label">${label}</div></div>`;
-  }
-
   async function refreshActivity() {
+    const version = ++activityVersion;
     try {
-      const res = await api("/api/activity");
+      const res = await api("/api/activity", { cache: "no-store" });
       if (!res.ok) throw new Error(res.status);
       const data = await res.json();
-      renderActivity(data.items || []);
+      if (version !== activityVersion) return;
+      activityItems = Array.isArray(data.items) ? data.items : [];
+      activityHistoryNote = [
+        data.queueStorageWarning && "Queue storage is unavailable; new downloads are paused.",
+        data.historyTruncated && Number.isInteger(data.historyLimit) && `Showing the latest ${data.historyLimit} finished entries.`,
+      ].filter(Boolean).join(" ");
+      renderActivity();
     } catch (err) {
-      activityContainer.innerHTML = `<div class="empty-state">Could not reach the backend to load activity.</div>`;
+      if (version !== activityVersion) return;
+      activitySummary.textContent = "Could not refresh activity.";
+      if (!activityItems.length) {
+        activityRendered = null;
+        activityContainer.innerHTML = '<div class="empty-state">Could not reach the backend to load activity.</div>';
+      }
     }
   }
 
@@ -2096,6 +2370,7 @@
       activeBadge.hidden = outstanding === 0;
       activeBadge.textContent = outstanding;
       announceFinished(items);
+      reconcileAlbumActivity(items);
     } catch {}
   }
 
@@ -2103,59 +2378,86 @@
   const CHECK_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
   const X_ICON = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
 
-  function renderActivity(items) {
-    if (!items.length) {
-      activitySummary.textContent = "";
-      activityContainer.innerHTML = `<div class="empty-state">Nothing here yet. Downloads you start will show up in this list.</div>`;
-      return;
+  const ACTIVITY_VIEWS = {
+    queue: { label: "In queue", icon: INBOX_ICON, empty: "Nothing is queued or downloading." },
+    completed: { label: "Completed", icon: CHECK_ICON, empty: "No completed downloads yet." },
+    failed: { label: "Failed", icon: X_ICON, empty: "No failed downloads." },
+    skipped: { label: "Already in library", icon: CHECK_ICON, empty: "No downloads skipped." },
+  };
+  for (const [view, { label, icon }] of Object.entries(ACTIVITY_VIEWS)) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "stat-card";
+    card.dataset.activityView = view;
+    card.setAttribute("aria-controls", "activityContainer");
+    card.innerHTML = `<span class="stat-value">${icon}<span data-count>0</span></span><span class="stat-label">${label}</span>`;
+    activityFilters.appendChild(card);
+  }
+  activityFilters.addEventListener("click", e => {
+    const filter = e.target.closest("[data-activity-view]")?.dataset.activityView;
+    if (!filter || !Object.hasOwn(ACTIVITY_VIEWS, filter)) return;
+    activityFilterChosen = true;
+    activityFilter = filter;
+    renderActivity();
+  });
+
+  function renderActivity() {
+    const downloading = activityItems.filter(a => a.status === "downloading");
+    const queued = activityItems.filter(a => a.status === "queued");
+    const buckets = {
+      queue: [...downloading, ...queued.slice().reverse()],
+      completed: activityItems.filter(a => a.status === "completed"),
+      failed: activityItems.filter(a => a.status === "failed"),
+      skipped: activityItems.filter(a => a.status === "skipped"),
+    };
+    for (const name of ["completed", "failed", "skipped"]) {
+      buckets[name].sort((a, b) => (b.finishedAt || b.startedAt || 0) - (a.finishedAt || a.startedAt || 0));
     }
-    const downloading = items.filter(a => a.status === "downloading");
-    const queued = items.filter(a => a.status === "queued");
-    const completed = items.filter(a => a.status === "completed" || a.status === "skipped").length;
-    const failed = items.filter(a => a.status === "failed").length;
-    activitySummary.textContent = "";
-
-    const stats = `
-      <div class="stat-row">
-        ${statCard(INBOX_ICON, downloading.length + queued.length, "In queue")}
-        ${statCard(CHECK_ICON, completed, "Completed")}
-        ${statCard(X_ICON, failed, "Failed")}
-      </div>`;
-
-    // Downloading now, then waiting, in working order. Finished items drop
-    // off and surface as toasts, or they would push the queue off screen.
-    const inQueue = [...downloading, ...queued.slice().reverse()];
-    const rows = inQueue.map((a, i) => `
-      <tr>
-        <td class="num">${a.status === "downloading" ? "" : i}</td>
-        <td>${esc(a.title)}</td>
-        <td>${esc(a.artist || "")}</td>
-        <td>${esc(a.album || "")}</td>
-        <td>${a.status === "downloading"
-          ? `<div class="progress-track"><div class="progress-fill"></div></div>`
-          : `<span class="queued-pill">Queued</span>`}</td>
-        <td class="num">${a.status === "downloading" ? fmtElapsed(a.startedAt, a.finishedAt) : ""}</td>
-      </tr>`).join("");
-
-    const table = inQueue.length
-      ? `<table class="data-table">
+    if (!activityFilterChosen) {
+      activityFilter = ["queue", "failed", "completed", "skipped"].find(name => buckets[name].length) || "queue";
+    }
+    for (const card of activityFilters.querySelectorAll("[data-activity-view]")) {
+      const view = card.dataset.activityView;
+      const n = String(buckets[view].length);
+      const count = card.querySelector("[data-count]");
+      if (count.textContent !== n) count.textContent = n;
+      card.setAttribute("aria-pressed", String(activityFilter === view));
+    }
+    const items = buckets[activityFilter];
+    activitySummary.textContent = activityHistoryNote;
+    clearActivityBtn.disabled = activityClearing || buckets.completed.length + buckets.failed.length + buckets.skipped.length === 0;
+    const label = { downloading: "Downloading", queued: "Queued", completed: "Downloaded", failed: "Failed", skipped: "Already in library" };
+    const rows = items.map((a, i) => `<tr>
+      <td class="num">${a.status === "queued" ? i - downloading.length + 1 : ""}</td>
+      <td>${esc(a.title || "Track")}${a.filename ? `<span class="activity-filename">${esc(a.filename)}</span>` : ""}</td>
+      <td>${esc(a.artist || "")}</td><td>${esc(a.album || "")}</td>
+      <td><span class="activity-status">${label[a.status]}</span>${a.status === "downloading"
+        ? '<div class="progress-track" aria-hidden="true"><div class="progress-fill"></div></div>' : ""}
+      ${a.status === "failed" ? `<span class="activity-error">${esc(a.error || "Download failed without a reported reason.")}</span>` : ""}</td>
+      <td class="num">${a.status === "downloading" ? fmtElapsed(a.startedAt, a.finishedAt)
+        : a.finishedAt ? esc(new Date(a.finishedAt).toLocaleString()) : ""}</td>
+    </tr>`).join("");
+    const next = items.length
+      ? `<div class="activity-table-wrap"><table class="data-table">
           <thead><tr><th>#</th><th>Title</th><th>Artist</th><th>Album</th><th>Status</th><th>Time</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>`
-      : `<div class="empty-state">Queue is empty. Nothing is downloading right now.</div>`;
-
-    activityContainer.innerHTML = `${stats}${table}`;
+          <tbody>${rows}</tbody></table></div>`
+      : `<div class="empty-state">${ACTIVITY_VIEWS[activityFilter].empty}</div>`;
+    if (activityRendered !== next) { activityRendered = next; activityContainer.innerHTML = next; }
   }
 
   clearActivityBtn.addEventListener("click", async () => {
+    if (activityClearing || !window.confirm("Clear completed, failed and skipped download history? Active downloads will stay in the queue.")) return;
+    activityClearing = true;
     clearActivityBtn.disabled = true;
     try {
-      await api("/api/activity", { method: "DELETE" });
+      const res = await api("/api/activity", { method: "DELETE" });
+      if (!res.ok) throw new Error("Could not clear history");
       await refreshActivity();
     } catch (err) {
-      console.error(err);
+      activitySummary.textContent = err.message || "Could not clear history.";
     } finally {
-      clearActivityBtn.disabled = false;
+      activityClearing = false;
+      clearActivityBtn.disabled = !activityItems.some(a => ["completed", "failed", "skipped"].includes(a.status));
     }
   });
 
