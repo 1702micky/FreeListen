@@ -508,7 +508,7 @@
         <button type="button" role="tab" data-mode="song" aria-selected="true">Songs</button>
         <button type="button" role="tab" data-mode="album" aria-selected="false">Albums</button>
         <button type="button" role="tab" data-mode="artist" aria-selected="false">Artists</button>
-        <button type="button" role="tab" data-mode="playlist" aria-selected="false">Playlists</button>
+        <button type="button" role="tab" data-mode="playlist" aria-selected="false">Spotify Links</button>
       </div>
 
       <form id="form">
@@ -935,8 +935,8 @@
     // Not a MusicBrainz search: submit branches to searchPlaylist(). These
     // fields only drive the shared placeholder, hint and status UI.
     playlist: {
-      placeholder: "Paste a Spotify playlist link",
-      hint: "Paste a public Spotify playlist link, e.g. <code>https://open.spotify.com/playlist/...</code>",
+      placeholder: "Paste a Spotify playlist or album link",
+      hint: "Paste a public Spotify playlist or album link, e.g. <code>https://open.spotify.com/album/...</code>",
       noun: "tracks"
     }
   };
@@ -1261,7 +1261,11 @@
     statusEl.className = isError ? "error" : "";
   }
 
-  function setMode(newMode) {
+  let searchEpoch = 0;
+
+  function setMode(newMode, rerun = true) {
+    searchEpoch++;
+    btn.disabled = false;
     mode = newMode;
     const cfg = MODES[mode];
     tabs.forEach(t => t.setAttribute("aria-selected", String(t.dataset.mode === mode)));
@@ -1271,13 +1275,25 @@
     sortLabel.hidden = mode === "playlist";
     dlPlaylistAllBtn.hidden = true;
     // Re-run the current search in the new mode, if there is one.
-    if (input.value.trim()) runSearch(input.value.trim());
+    if (rerun && input.value.trim()) runSearch(input.value.trim(), false);
     else { list.innerHTML = ""; setStatus(""); }
     input.focus();
   }
 
-  function runSearch(raw) {
-    return mode === "playlist" ? searchPlaylist(raw) : search(raw);
+  function isSpotifyAlbumLink(raw) {
+    if (/^spotify:album:/i.test(raw)) return true;
+    try {
+      const url = new URL(raw);
+      return url.hostname === "open.spotify.com" && /\/(?:intl-[a-z-]+\/|embed\/)?album\//i.test(url.pathname);
+    } catch { return false; }
+  }
+
+  function runSearch(raw, autoSwitch = true) {
+    const albumLink = isSpotifyAlbumLink(raw);
+    if (albumLink && autoSwitch && mode !== "playlist") setMode("playlist", false);
+    if (mode === "playlist") return searchSpotifyLink(raw, albumLink);
+    if (albumLink) return setStatus("Open Spotify Links to load this album.");
+    return search(raw);
   }
 
   const PAGE_SIZE = 100;
@@ -1311,6 +1327,7 @@
   }
 
   async function search(raw) {
+    const epoch = ++searchEpoch;
     const searchMode = mode;
     const cfg = MODES[searchMode];
     const query = cfg.buildQuery ? cfg.buildQuery(raw) : buildQuery(raw, cfg.titleField);
@@ -1323,8 +1340,10 @@
     try {
       const { items: raws, total } = await mbSearchPaged(
         cfg, query, pagesFor(raw, searchMode),
-        found => setStatus(`Searching… (${found} so far)`)
+        found => { if (epoch === searchEpoch) setStatus(`Searching… (${found} so far)`); }
       );
+
+      if (epoch !== searchEpoch) return;
 
       // Songs get collapsed to one row each; albums and artists are already
       // one row per thing as MusicBrainz returns them.
@@ -1340,13 +1359,13 @@
         popularityOk = await addPopularity(items, cfg);
       }
 
-      if (searchMode !== mode) return; // user switched tabs mid-search
+      if (epoch !== searchEpoch) return; // user moved on mid-search
       current = { items, count: total, mode: searchMode, popularityFailed: !popularityOk };
       render();
     } catch (err) {
-      setStatus(err.message || "Something went wrong.", true);
+      if (epoch === searchEpoch) setStatus(err.message || "Something went wrong.", true);
     } finally {
-      btn.disabled = false;
+      if (epoch === searchEpoch) btn.disabled = false;
     }
   }
 
@@ -1665,7 +1684,7 @@
     await enrichPlaylistTrack(rec);
     await postDownload({
       query: lyricsQueryFor(rec.title, artist), title: rec.title, artist,
-      album: rec.album, year: rec.year, genre: rec.genre,
+      album: rec.album, albumArtist: rec.albumArtist, year: rec.year, genre: rec.genre,
       trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl,
       partOfAlbum: rec.partOfAlbum === true,
       ...recordingIdentity(rec),
@@ -1679,12 +1698,14 @@
   async function downloadTracksBulk(button, tracks, artistFor) {
     const original = button.innerHTML; // innerHTML so the icon survives the restore
     button.disabled = true;
+    const epoch = searchEpoch;
+    const stillCurrent = () => button !== dlPlaylistAllBtn || epoch === searchEpoch;
 
     let queued = 0;
     let failed = 0;
     for (let i = 0; i < tracks.length; i++) {
       const rec = tracks[i];
-      button.textContent = `Queuing ${i + 1}/${tracks.length}…`;
+      if (stillCurrent()) button.textContent = `Queuing ${i + 1}/${tracks.length}…`;
       try {
         await downloadOneTrack(rec, artistFor(rec));
         queued++;
@@ -1694,11 +1715,11 @@
       }
     }
 
-    button.textContent = `Queued ${queued} ✓`;
+    if (stillCurrent()) button.textContent = `Queued ${queued} ✓`;
     if (failed) showToast("failed", `${failed} track${failed === 1 ? "" : "s"} not queued`, "See the browser console for details");
     else showToast("completed", `Queued ${queued} track${queued === 1 ? "" : "s"}`, "Downloading in the background");
     refreshActivitySoon();
-    setTimeout(() => { button.innerHTML = original; button.disabled = false; }, 2500);
+    setTimeout(() => { if (stillCurrent()) { button.innerHTML = original; button.disabled = false; } }, 2500);
   }
 
   async function downloadArtistTopTracks(button) {
@@ -1830,46 +1851,50 @@
     list.innerHTML = sorted(items).map(toRow).join("");
   }
 
-  // ---------------- Playlists ----------------
-  // Not a MusicBrainz search. /api/playlist proxies to playlist-backend when
-  // configured, and falls back to the embed page or official API otherwise.
-  async function searchPlaylist(url) {
+  // ---------------- Spotify links ----------------
+  async function searchSpotifyLink(url, albumLink) {
     if (!url.trim()) return;
+    const epoch = ++searchEpoch;
+    const label = albumLink ? "album" : "playlist";
     btn.disabled = true;
-    setStatus("Loading playlist…");
+    setStatus(`Loading ${label}…`);
     list.innerHTML = "";
     dlPlaylistAllBtn.hidden = true;
 
     try {
-      const res = await fetch(`/api/playlist?url=${encodeURIComponent(url.trim())}`);
+      const endpoint = albumLink ? "/api/spotify/album" : "/api/playlist";
+      const res = await api(`${endpoint}?url=${encodeURIComponent(url.trim())}`);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `Playlist fetch failed (${res.status})`);
-      if (mode !== "playlist") return; // switched tabs while loading
+      if (!res.ok) throw new Error(data.error || `Could not load ${label} (${res.status})`);
+      if (epoch !== searchEpoch) return;
 
-      const tracks = data.tracks || [];
-      const playlistId = url.match(/playlist[/:]([a-zA-Z0-9]+)/)?.[1];
+      const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+      const playlistId = !albumLink && url.match(/playlist[/:]([a-zA-Z0-9]+)/)?.[1];
       current = { items: tracks, count: tracks.length, mode: "playlist", popularityFailed: false,
-        playlistId, playlistName: data.name || "Playlist", playlistTruncated: !!data.truncated };
+        albumLink, playlistId, playlistName: data.name || "Playlist", playlistTruncated: !!data.truncated };
       if (!tracks.length) {
-        setStatus("No tracks found in that playlist.");
+        setStatus(`No tracks found in that ${label}.`);
         return;
       }
       const note = data.truncated
-        ? ` (showing the first ${tracks.length}; add Spotify credentials in Settings for the full playlist)`
+        ? ` (only ${tracks.length} tracks available; the listing may be incomplete)`
         : "";
-      setStatus(`"${data.name || "Playlist"}" - ${tracks.length} tracks${note}`);
+      setStatus(`"${data.name || (albumLink ? "Album" : "Playlist")}" · ${tracks.length} tracks${note}`);
       list.innerHTML = tracks.map(playlistTrackRow).join("");
+      dlPlaylistAllBtn.disabled = false;
       dlPlaylistAllBtn.hidden = false;
-      dlPlaylistAllBtn.innerHTML = `${DOWNLOAD_ICON} Download all ${tracks.length} tracks${data.truncated ? "" : " + M3U"}`;
+      dlPlaylistAllBtn.innerHTML = albumLink
+        ? `${DOWNLOAD_ICON} ${data.truncated ? "Download listed tracks" : "Download album"} (${tracks.length})`
+        : `${DOWNLOAD_ICON} Download all ${tracks.length} tracks${data.truncated ? "" : " + M3U"}`;
     } catch (err) {
-      setStatus(err.message || "Something went wrong.", true);
+      if (epoch === searchEpoch) setStatus(err.message || "Something went wrong.", true);
     } finally {
-      btn.disabled = false;
+      if (epoch === searchEpoch) btn.disabled = false;
     }
   }
 
   function playlistTrackRow(rec, idx) {
-    const meta = [rec.album, rec.year].filter(Boolean).map(esc);
+    const meta = [rec.partOfAlbum && rec.trackNumber ? `Track ${rec.trackNumber}` : null, rec.album, rec.year].filter(Boolean).map(esc);
     return `
       <li>
         <div class="art">♪</div>
@@ -1901,18 +1926,21 @@
     }
     await runDownload(button, {
       query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist, album: rec.album, year: rec.year,
-      trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl, ...recordingIdentity(rec)
+      trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl,
+      albumArtist: rec.albumArtist, partOfAlbum: rec.partOfAlbum === true, ...recordingIdentity(rec),
     });
   }
 
   async function downloadPlaylistAll(button) {
-    if (!current.items.length) return;
+    if (button.hidden || current.mode !== "playlist" || !current.items.length) return;
+    if (current.albumLink) return downloadTracksBulk(button, current.items, rec => rec.artist);
     const { items, playlistId, playlistName, playlistTruncated } = current;
     if (playlistTruncated || !playlistId) {
       // Do not export a misleadingly complete playlist from a truncated source.
       showToast("failed", "M3U export unavailable", "Downloading the available tracks only");
       return downloadTracksBulk(button, items, rec => rec.artist);
     }
+    const epoch = searchEpoch;
     const original = button.innerHTML;
     button.disabled = true;
     try {
@@ -1931,7 +1959,7 @@
       } catch (err) { console.warn("Library preflight unavailable:", err); }
       const tracks = [];
       for (const [i, rec] of items.entries()) {
-        button.textContent = `Preparing ${i + 1}/${items.length}…`;
+        if (epoch === searchEpoch) button.textContent = `Preparing ${i + 1}/${items.length}…`;
         if (!matches.has(i)) await enrichPlaylistTrack(rec);
         tracks.push({
           query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist,
@@ -1952,13 +1980,15 @@
     } catch (err) {
       showToast("failed", "Playlist download failed", err.message || String(err));
     } finally {
-      button.innerHTML = original;
-      button.disabled = false;
+      if (epoch === searchEpoch) {
+        button.innerHTML = original;
+        button.disabled = false;
+      }
     }
   }
 
   tabs.forEach(t => t.addEventListener("click", () => { if (t.dataset.mode !== mode) setMode(t.dataset.mode); }));
-  sortEl.addEventListener("change", () => { if (current.items.length) render(); });
+  sortEl.addEventListener("change", () => { if (current.mode === mode && mode !== "playlist" && current.items.length) render(); });
   form.addEventListener("submit", e => {
     e.preventDefault();
     runSearch(input.value.trim());
@@ -2423,10 +2453,11 @@
     // dozen times per album.
     const albums = new Map();
     for (const t of items) {
-      const key = `${t.artist || "Unknown artist"}|${t.album || ""}`;
+      const artist = t.albumArtist || t.artist || "Unknown artist";
+      const key = `${artist}|${t.album || ""}`;
       if (!albums.has(key)) {
         albums.set(key, {
-          artist: t.artist || "Unknown artist",
+          artist,
           album: t.album || "Singles",
           year: t.year || "",
           tracks: [],

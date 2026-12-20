@@ -26,6 +26,7 @@ test("cover art allowlist", async t => {
       "https://coverartarchive.org/release/abc/front-250",
       "https://ia801504.us.archive.org/x/front.jpg",
       "https://i.scdn.co/image/ab67616d0000",
+      "https://image-cdn-fa.spotifycdn.com/image/sample",
     ]) {
       assert.equal(srv.allowedCoverArtUrl(url), true, url);
     }
@@ -206,4 +207,14 @@ test("password hashing", async t => {
   await t.test("does not contain the password", () => {
     assert.ok(!srv.hashPassword("correct horse", "salt-a").includes("correct"));
   });
+});
+
+test("uses one album directory for tracks with different performers", () => {
+  srv._setSettingsForTest({ albumTemplate: "{artist}/{album}/{track} - {title}" });
+  const a = srv.renderDestination({ artist: "Performer A", albumArtist: "Album Artist", album: "Album", title: "Part A" }, 1);
+  const b = srv.renderDestination({ artist: "Performer B", albumArtist: "Album Artist", album: "Album", title: "Part B" }, 2);
+  assert.equal(a.dir, path.join(SAVE_DIR, "Album Artist", "Album"));
+  assert.equal(b.dir, a.dir);
+  assert.equal(a.baseName, "01 - Part A");
+  assert.equal(b.baseName, "02 - Part B");
 });

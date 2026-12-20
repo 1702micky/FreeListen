@@ -65,7 +65,7 @@ test("before an account exists", async t => {
   });
 
   await t.test("every other route refuses", async () => {
-    for (const p of ["/api/settings", "/api/library", "/api/activity", "/api/playlist?url=x"]) {
+    for (const p of ["/api/settings", "/api/library", "/api/activity", "/api/playlist?url=x", "/api/spotify/album?url=x"]) {
       const r = await json(p);
       assert.equal(r.status, 403, `${p} should refuse before setup`);
       assert.equal(r.body.setupRequired, true, p);
