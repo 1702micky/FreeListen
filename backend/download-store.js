@@ -4,6 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+const MAX_RETRY_JOB_BYTES = 8192;
+const MAX_RETRY_ENTRIES = 300;
 const STATES = new Set(["queued", "downloading", "completed", "failed", "skipped"]);
 const isActive = record => record.status === "queued" || record.status === "downloading";
 const list = rows => Array.isArray(rows) ? rows : [];
@@ -20,6 +22,20 @@ function validate(state) {
     records.set(record.id, record);
   }
   if (new Set(state.visible).size !== state.visible.length || state.visible.some(id => !records.has(id))) badState();
+  const visible = new Set(state.visible);
+  if (state.retries !== undefined) {
+    if (!Array.isArray(state.retries) || state.retries.length > MAX_RETRY_ENTRIES) badState();
+    const seen = new Set();
+    for (const entry of state.retries) {
+      if (!entry || seen.has(entry.id) || !visible.has(entry.id) || records.get(entry.id)?.status !== "failed" ||
+          !entry.job || typeof entry.job !== "object" || Array.isArray(entry.job) ||
+          Buffer.byteLength(JSON.stringify(entry.job)) > MAX_RETRY_JOB_BYTES) badState();
+      seen.add(entry.id);
+    }
+  }
+  for (const record of records.values()) {
+    if (record.retryId !== undefined && (!validId(record.retryId) || record.retryId === record.id || record.retryId >= state.nextId)) badState();
+  }
   const live = new Set();
   for (const entry of state.jobs) {
     const record = entry && records.get(entry.id);
@@ -93,4 +109,4 @@ function retained(records, limit) {
   return { items: all.filter(record => isActive(record) || keep.has(record.id)), truncated: true };
 }
 
-module.exports = { readQueue, writeQueue, isActive, retained };
+module.exports = { readQueue, writeQueue, isActive, retained, MAX_RETRY_JOB_BYTES };

@@ -4,12 +4,13 @@ const fs = require("fs");
 const os = require("os");
 const crypto = require("crypto");
 const { exportPlaylist } = require("./playlist-export");
-const { readQueue, writeQueue, isActive, retained } = require("./download-store");
+const { readQueue, writeQueue, isActive, retained, MAX_RETRY_JOB_BYTES } = require("./download-store");
 const { createLibraryManager, TRASH } = require("./library-manager");
 const { createMergeManager } = require("./duplicate-merge");
 const { createDuplicateIndex, compatible, songKey, sourceIds, durationMs, MODES: DUPLICATE_MODES } = require("./duplicate-index");
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
+const { makeTransfer, providerFor, runTransfer } = require("./download-telemetry");
 const { createRecordingMatcher, recordingUrl: canonicalRecordingUrl } = require("./recording-matching");
 const ffmpegPath = require("ffmpeg-static");
 const { spotifyAlbumId, fetchSpotifyAlbum } = require("./spotify-album");
@@ -720,13 +721,31 @@ function finishActivity(record, status, extra = {}) {
   record.status = status;
   record.finishedAt = Date.now();
   Object.assign(record, extra);
+  const task = queueJobs.get(record.id);
+  if (status === "failed" && task) {
+    if (task.writeStarted) record.retryBlocked = "possible-library-write";
+    else {
+      const job = retryRecipe(task.job);
+      if (job) {
+        retryJobs.set(record.id, job);
+        record.canRetry = true;
+      }
+    }
+  }
   queueJobs.delete(record.id);
   saveQueueOrPause();
   queueMicrotask(processPlaylistExports);
 }
 
+// Live transfer data is separate from durable queue/history rows.
+const liveTransfers = new WeakMap();
+
 app.get("/api/activity", (req, res) => {
-  res.json({ items: activity, queued: pending.length, active: activeJobs,
+  const items = activity.map(record => {
+    const transfer = record.status === "downloading" ? liveTransfers.get(record)?.snapshot() : null;
+    return transfer ? { ...record, transfer } : record;
+  });
+  res.json({ items, queued: pending.length, active: activeJobs,
     historyLimit: MAX_ACTIVITY, historyTruncated, queueStorageWarning: Boolean(queueStorageError) });
 });
 
@@ -1101,6 +1120,7 @@ function jobKey(tags, trackNumber) {
 // these, since nothing is written yet.
 const inFlight = new Map(); // jobKey -> activity record
 const queueJobs = new Map(); // id -> { job, record, key, writeStarted }
+const retryJobs = new Map(); // retained failed audio rows only; never exposed by the Activity API
 const activePlaylistExports = new Map(); // Spotify id -> { id, name, record, records, phase }
 let queueStorageError = null;
 let queueStorageTimer = null;
@@ -1110,6 +1130,10 @@ function saveQueueOrPause() {
   if (queueReadBlocked) return false; // Never replace an unreadable existing snapshot.
   const keep = retained(activity, MAX_ACTIVITY);
   const items = new Map(keep.items.map(record => [record.id, record]));
+  const retries = keep.items.flatMap(record => {
+    const job = retryJobs.get(record.id);
+    return job && record.status === "failed" && record.retryId === undefined ? [{ id: record.id, job }] : [];
+  });
   for (const task of queueJobs.values()) items.set(task.record.id, task.record);
   for (const batch of activePlaylistExports.values()) {
     items.set(batch.record.id, batch.record);
@@ -1118,13 +1142,15 @@ function saveQueueOrPause() {
   try {
     writeQueue(DOWNLOAD_STORE_FILE, {
       version: 1, nextId: nextActivityId, historyTruncated: historyTruncated || keep.truncated,
-      visible: keep.items.map(record => record.id), records: [...items.values()],
+      visible: keep.items.map(record => record.id), records: [...items.values()], retries,
       jobs: [...queueJobs.values()].map(({ record, job, key, writeStarted }) =>
         ({ id: record.id, job, key, writeStarted })),
       exports: [...activePlaylistExports.values()].map(({ record, records, id, name, phase }) =>
         ({ recordId: record.id, trackIds: records.map(item => item.id), id, name, phase })),
     });
     activity = keep.items;
+    const retainedRetries = new Set(retries.map(item => item.id));
+    for (const id of retryJobs.keys()) if (!retainedRetries.has(id)) retryJobs.delete(id);
     historyTruncated ||= keep.truncated;
     queueStorageError = null;
     if (queueStorageTimer) clearTimeout(queueStorageTimer);
@@ -1159,15 +1185,58 @@ function activeDownloadAt(destinationKey) {
   return activeDownloadsByDestination().get(destinationKey) || null;
 }
 
-function stageDownload(job) {
+function downloadQueueKey(job, qualifyRecording = true) {
   const mode = job.duplicateMode;
+  if (mode === "disabled") return crypto.randomUUID();
   const destinationKey = jobKey(job.tags, job.trackNumber);
-  const key = mode === "disabled" ? crypto.randomUUID() :
-    mode === "smart" ? JSON.stringify([destinationKey, songKey(job.identity), job.identity.ids, job.identity.durationMs, job.identity.preserveAlbum]) : destinationKey;
+  const key = mode === "smart"
+    ? JSON.stringify([destinationKey, songKey(job.identity), job.identity.ids, job.identity.durationMs, job.identity.preserveAlbum])
+    : destinationKey;
+  // A verified candidate must never attach to an in-flight job for a
+  // different candidate (including an unchecked plain-text search).
+  return qualifyRecording && job.recordingUrl ? JSON.stringify([key, job.recordingUrl]) : key;
+}
+
+function retryRecipe(raw) {
+  if (!raw || typeof raw.query !== "string" || !raw.query.trim() ||
+      typeof raw.tags?.title !== "string" || !raw.tags.title.trim() ||
+      typeof raw.tags?.artist !== "string" || !raw.tags.artist.trim() ||
+      !DUPLICATE_MODES.includes(raw.duplicateMode)) return null;
+  const recordingUrl = raw.recordingUrl == null ? null : canonicalRecordingUrl(raw.recordingUrl);
+  if (raw.recordingUrl != null && !recordingUrl) return null;
+  const tags = { title: raw.tags.title, artist: raw.tags.artist };
+  for (const field of ["album", "albumArtist", "year", "genre", "trackNumber"]) {
+    if (typeof raw.tags[field] === "string") tags[field] = raw.tags[field];
+  }
+  const track = ["number", "string"].includes(typeof raw.trackNumber) ? Number(raw.trackNumber) : NaN;
+  const trackNumber = Number.isInteger(track) && track > 0 && track < 1000 ? track : null;
+  const job = {
+    query: raw.query, tags, trackNumber, recordingUrl,
+    coverArtUrl: allowedCoverArtUrl(raw.coverArtUrl) ? raw.coverArtUrl : null,
+    identity: { title: tags.title, artist: tags.artist,
+      album: typeof raw.identity?.album === "string" ? raw.identity.album : null,
+      durationMs: durationMs(raw.identity?.durationMs), ids: sourceIds(raw.identity?.ids),
+      preserveAlbum: raw.identity?.preserveAlbum === true },
+    duplicateMode: raw.duplicateMode,
+  };
+  return Buffer.byteLength(JSON.stringify(job)) <= MAX_RETRY_JOB_BYTES ? job : null;
+}
+
+function stageDownload(job, retryOf) {
+  const key = downloadQueueKey(job);
   const already = inFlight.get(key);
   if (already) return { record: already, duplicate: true };
+  if (job.recordingUrl && job.duplicateMode !== "disabled") {
+    // Pre-retry releases persisted a key without the candidate. Keep a
+    // pending job's original key, but only adopt it for the same recording.
+    const older = inFlight.get(downloadQueueKey(job, false));
+    if (older && queueJobs.get(older.id)?.job.recordingUrl === job.recordingUrl) {
+      return { record: older, duplicate: true };
+    }
+  }
 
-  const record = addActivity({ title: job.tags.title, artist: job.tags.artist, album: job.tags.album || null });
+  const record = addActivity({ title: job.tags.title, artist: job.tags.artist, album: job.tags.album || null,
+    ...(retryOf === undefined ? {} : { retryOf }) });
   const task = { job, record, key, writeStarted: false };
   inFlight.set(key, record);
   queueJobs.set(record.id, task);
@@ -1232,6 +1301,14 @@ function restoreDownloadQueue() {
   historyTruncated = Boolean(snapshot.historyTruncated);
   const records = new Map(snapshot.records.map(record => [record.id, record]));
   activity = snapshot.visible.map(id => records.get(id));
+  for (const record of activity) delete record.canRetry;
+  for (const entry of snapshot.retries || []) {
+    const record = records.get(entry.id);
+    const job = retryRecipe(entry.job);
+    if (!job || record.retryBlocked || record.retryId !== undefined) continue;
+    retryJobs.set(record.id, job);
+    record.canRetry = true;
+  }
   let changed = false;
   function interrupt(record, error) {
     Object.assign(record, { status: "failed", finishedAt: Date.now(), error });
@@ -1242,6 +1319,7 @@ function restoreDownloadQueue() {
     const record = records.get(saved.id);
     const task = { record, job: saved.job, key: saved.key, writeStarted: saved.writeStarted === true };
     if (record.status === "downloading" && task.writeStarted) {
+      record.retryBlocked = "possible-library-write";
       interrupt(record, "Interrupted while saving to the library. Check the destination before retrying.");
       continue;
     }
@@ -1256,6 +1334,7 @@ function restoreDownloadQueue() {
   for (const saved of snapshot.exports) {
     const record = records.get(saved.recordId);
     if (saved.phase === "writing") {
+      record.retryBlocked = "playlist-export";
       interrupt(record, "Interrupted while writing the M3U. Check Library → Playlists before retrying.");
       continue;
     }
@@ -1325,6 +1404,49 @@ app.post("/api/download", (req, res) => {
   res.json({ ok: true, queued: !duplicate, duplicate, id: record.id, position: pending.length });
 });
 
+app.post("/api/activity/:id/retry", (req, res) => {
+  const rawId = req.params.id;
+  const id = Number(rawId);
+  if (!/^[1-9]\d*$/.test(rawId) || !Number.isSafeInteger(id)) return res.status(400).json({ error: "Invalid Activity ID." });
+  const original = activity.find(item => item.id === id);
+  if (!original) return res.status(404).json({ error: "That Activity item is no longer in history." });
+  if (original.status !== "failed") return res.status(409).json({ error: "Only failed downloads can be retried." });
+  if (original.retryId !== undefined) {
+    return res.json({ ok: true, queued: false, duplicate: true, id: original.retryId, position: pending.length });
+  }
+  if (original.retryBlocked === "possible-library-write" || /^(Interrupted while saving to the library)/.test(original.error || "")) {
+    return res.status(409).json({ error: "A file may already have been written. Check the destination before starting a new download." });
+  }
+  if (original.retryBlocked === "playlist-export" || (original.artist === "M3U playlist export" && !retryJobs.has(id))) {
+    return res.status(409).json({ error: "Check Library → Playlists and reopen the playlist to start a new export." });
+  }
+  const job = retryJobs.get(id);
+  if (!job) return res.status(409).json({ error: "This older or unsupported item cannot be retried. Start a new download." });
+  if (queueStorageError) return res.status(503).json({ error: "Download queue storage is unavailable. Nothing was added." });
+
+  if (job.duplicateMode !== "disabled" && job.recordingUrl) {
+    const destinationKey = jobKey(job.tags, job.trackNumber);
+    if ([...queueJobs.values()].some(task => task.job.recordingUrl !== job.recordingUrl &&
+        jobKey(task.job.tags, task.job.trackNumber) === destinationKey)) {
+      return res.status(409).json({ error: "A different recording for this destination is already queued. Retry after it finishes." });
+    }
+  }
+
+  const firstId = nextActivityId;
+  const prevPending = pending.length;
+  const { record, duplicate } = stageDownload(job, id);
+  original.retryId = record.id;
+  original.canRetry = false;
+  if (!saveQueueOrPause()) {
+    delete original.retryId;
+    original.canRetry = true;
+    undoStaging(prevPending, firstId);
+    return res.status(503).json({ error: "Download queue storage is unavailable. Nothing was added." });
+  }
+  pumpQueue();
+  res.json({ ok: true, queued: !duplicate, duplicate, id: record.id, position: pending.length });
+});
+
 app.post("/api/playlist/download", (req, res) => {
   const { id, name, tracks } = req.body || {};
   if (typeof id !== "string" || !/^[A-Za-z0-9]{1,64}$/.test(id) ||
@@ -1337,7 +1459,8 @@ app.post("/api/playlist/download", (req, res) => {
   catch (err) { return res.status(400).json({ error: err.message }); }
   const firstId = nextActivityId;
   const prevPending = pending.length;
-  const record = addActivity({ title: name, artist: "M3U playlist export", status: "downloading", startedAt: Date.now() });
+  const record = addActivity({ title: name, artist: "M3U playlist export", status: "downloading", startedAt: Date.now(),
+    retryBlocked: "playlist-export" });
   // Keep the exact Spotify order, including repeated positions sharing a job.
   const records = jobs.map(job => stageDownload(job).record);
   activePlaylistExports.set(id, { id, name, record, records, phase: "waiting" });
@@ -1478,11 +1601,14 @@ async function attemptDownload(job, record) {
     const prefix = SOURCE_SEARCH_PREFIX[settings.downloadSource] || SOURCE_SEARCH_PREFIX.youtube;
     const selected = job.recordingUrl == null ? null : canonicalRecordingUrl(job.recordingUrl);
     if (job.recordingUrl != null && !selected) throw new Error("Invalid recording link");
-    await ytDlp(selected || `${prefix}1:${query}`, ytDlpOpts, { env: ytDlpEnv });
+    const transfer = makeTransfer(providerFor(selected, settings.downloadSource), selected);
+    liveTransfers.set(record, transfer);
+    await runTransfer(ytDlp, selected || `${prefix}1:${query}`, ytDlpOpts, { env: ytDlpEnv }, update => transfer.accept(update));
 
     const produced = fs.readdirSync(tmpDir).find(f => f.toLowerCase().endsWith(`.${format}`));
     if (!produced) throw new Error(`Conversion did not produce a .${format} file`);
     const rawPath = path.join(tmpDir, produced);
+    transfer.tagging();
 
     // Best-effort: a missing/unreachable cover shouldn't fail the download.
     let coverBuffer = null;
@@ -1550,6 +1676,7 @@ async function attemptDownload(job, record) {
     console.log(`Saved: ${relKey(destPath)}`);
     finishActivity(record, "completed", { filename: path.basename(destPath), libraryPath: relKey(destPath) });
   } finally {
+    liveTransfers.delete(record);
     cleanup();
   }
 }

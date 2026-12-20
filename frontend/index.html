@@ -222,6 +222,13 @@
   .activity-table-wrap { overflow-x: auto; }
   .activity-error { display: block; max-width: 46ch; overflow-wrap: anywhere; color: var(--muted); margin-top: 4px; white-space: pre-line; font-size: .82rem; }
   .activity-status { white-space: nowrap; font-weight: 600; }
+  .activity-transfer { min-width: 10ch; }
+  .activity-source { display: block; font-size: .79rem; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+  .activity-rate { font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .activity-feedback:empty { display: none; }
+  .activity-progress { display: block; min-width: 85px; width: 100%; margin-top: 4px; accent-color: var(--accent); }
+  .activity-retry { white-space: nowrap; }
+
   .activity-filename { display: block; color: var(--muted); overflow-wrap: anywhere; font-size: .82rem; margin-top: 4px; }
   .stat-card .stat-value { font-size: 1.6rem; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: baseline; gap: 6px; }
   .stat-card .stat-value .icon { width: 15px; height: 15px; color: var(--accent); }
@@ -576,6 +583,7 @@
         <button type="button" class="toolbar-btn" id="clearActivityBtn">Clear history</button>
       </div>
       <div class="stat-row" id="activityFilters" role="group" aria-label="Filter download activity"></div>
+      <p class="muted-small activity-feedback" id="activityFeedback" role="status"></p>
       <div id="activityContainer"></div>
     </section>
 
@@ -2259,6 +2267,9 @@
   const activitySummary = document.getElementById("activitySummary");
   const activityFilters = document.getElementById("activityFilters");
   const clearActivityBtn = document.getElementById("clearActivityBtn");
+  const activityFeedback = document.getElementById("activityFeedback");
+  const sendingRetries = new Set();
+  const acceptedRetries = new Map();
   let activityFilter = "queue";
   let activityFilterChosen = false;
   let activityItems = [];
@@ -2290,6 +2301,8 @@
       const data = await res.json();
       if (version !== activityVersion) return;
       activityItems = Array.isArray(data.items) ? data.items : [];
+      const visibleIds = new Set(activityItems.map(a => Number(a.id)));
+      for (const id of acceptedRetries.keys()) if (!visibleIds.has(id)) acceptedRetries.delete(id);
       activityHistoryNote = [
         data.queueStorageWarning && "Queue storage is unavailable; new downloads are paused.",
         data.historyTruncated && Number.isInteger(data.historyLimit) && `Showing the latest ${data.historyLimit} finished entries.`,
@@ -2401,6 +2414,93 @@
     renderActivity();
   });
 
+  function formatRate(value) {
+    if (!Number.isFinite(value) || value <= 0) return "";
+    const scale = value >= 1e9 ? [1e9, "GB/s"] : value >= 1e6 ? [1e6, "MB/s"]
+      : value >= 1000 ? [1000, "kB/s"] : [1, "B/s"];
+    return `${(value / scale[0]).toLocaleString(undefined, { maximumFractionDigits: scale[0] === 1 ? 0 : 1 })} ${scale[1]}`;
+  }
+
+  function publicActivityPage(raw, provider) {
+    if (typeof raw !== "string") return null;
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== "https:" || url.port || url.username || url.password) return null;
+      if (provider === "youtube" && url.hostname === "www.youtube.com" && url.pathname === "/watch") {
+        const id = url.searchParams.get("v");
+        return /^[A-Za-z0-9_-]{11}$/.test(id || "") ? "https://www.youtube.com/watch?v=" + id : null;
+      }
+      if (provider === "soundcloud" && url.hostname === "soundcloud.com"
+        && /^\/[A-Za-z0-9_-]{1,100}\/[A-Za-z0-9_-]{1,160}$/.test(url.pathname)) {
+        return "https://soundcloud.com" + url.pathname;
+      }
+    } catch {}
+    return null;
+  }
+
+  function activityTransfer(a) {
+    if (a.status !== "downloading") return "";
+    const progress = a.transfer;
+    if (!progress || typeof progress !== "object") return "";
+    const providers = { youtube: "YouTube", soundcloud: "SoundCloud" };
+    const phases = { searching: "Finding recording…", downloading: "Downloading", converting: "Converting audio…",
+      tagging: "Writing tags…" };
+    const provider = Object.hasOwn(providers, progress.provider) ? providers[progress.provider] : "";
+    const phase = Object.hasOwn(phases, progress.phase) ? phases[progress.phase] : "";
+    const page = publicActivityPage(progress.pageUrl, progress.provider);
+    const source = provider ? (page
+      ? `Source: <a href="${esc(page)}" target="_blank" rel="noopener noreferrer">${provider}</a>`
+      : `Source: ${provider}`) : "";
+    const speed = progress.phase === "downloading" ? formatRate(progress.bytesPerSecond) : "";
+    const percent = progress.phase === "downloading" && Number.isFinite(progress.percent)
+      ? Math.round(Math.max(0, Math.min(100, progress.percent)) * 10) / 10 : null;
+    return [
+      source ? `<span class="activity-source">${source}</span>` : "",
+      phase ? `<span class="activity-source">${phase}</span>` : "",
+      (speed || percent !== null) ? `<span class="activity-rate">${[speed, percent !== null ? `${progress.percentEstimated ? "~" : ""}${percent}%` : ""].filter(Boolean).join(" · ")}</span>` : "",
+      percent !== null ? `<progress class="activity-progress" max="100" value="${percent}" aria-label="Download progress"></progress>` : "",
+    ].join("");
+  }
+
+  function activityRetry(a) {
+    if (a.status !== "failed" || !Number.isSafeInteger(a.id) || a.id < 1) return "";
+    const retryId = a.retryId || acceptedRetries.get(a.id);
+    if (retryId) return '<span class="activity-source">Retry requested</span>';
+    if (!a.canRetry) return "";
+    const sending = sendingRetries.has(a.id);
+    return `<button type="button" class="toolbar-btn activity-retry" data-retry-activity="${a.id}"
+      ${sending ? "disabled" : ""}>${sending ? "Queuing…" : "Retry"}</button>`;
+  }
+
+  activityContainer.addEventListener("click", async event => {
+    const button = event.target.closest("[data-retry-activity]");
+    if (!button) return;
+    const id = Number(button.dataset.retryActivity);
+    const item = activityItems.find(a => a.id === id);
+    if (!item || item.status !== "failed" || !item.canRetry || item.retryId
+      || acceptedRetries.has(id) || sendingRetries.has(id)) return;
+    sendingRetries.add(id);
+    renderActivity();
+    try {
+      const res = await api(`/api/activity/${id}/retry`, { method: "POST" });
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok || !result.ok || !Number.isSafeInteger(result.id)) {
+        throw new Error(result.error || "Could not retry this download.");
+      }
+      acceptedRetries.set(id, result.id);
+      activityFeedback.textContent = result.duplicate
+        ? `${item.title || "Track"}: retry already requested.`
+        : `${item.title || "Track"}: retry queued. Follow it in In queue.`;
+      await refreshActivity();
+      updateActiveBadge();
+    } catch (error) {
+      activityFeedback.textContent = error.message || "Could not retry this download.";
+    } finally {
+      sendingRetries.delete(id);
+      renderActivity();
+    }
+  });
+
   function renderActivity() {
     const downloading = activityItems.filter(a => a.status === "downloading");
     const queued = activityItems.filter(a => a.status === "queued");
@@ -2431,15 +2531,17 @@
       <td class="num">${a.status === "queued" ? i - downloading.length + 1 : ""}</td>
       <td>${esc(a.title || "Track")}${a.filename ? `<span class="activity-filename">${esc(a.filename)}</span>` : ""}</td>
       <td>${esc(a.artist || "")}</td><td>${esc(a.album || "")}</td>
-      <td><span class="activity-status">${label[a.status]}</span>${a.status === "downloading"
-        ? '<div class="progress-track" aria-hidden="true"><div class="progress-fill"></div></div>' : ""}
+      <td class="activity-transfer"><span class="activity-status">${label[a.status]}</span>
+      ${a.status === "downloading" ? activityTransfer(a) : ""}
       ${a.status === "failed" ? `<span class="activity-error">${esc(a.error || "Download failed without a reported reason.")}</span>` : ""}</td>
       <td class="num">${a.status === "downloading" ? fmtElapsed(a.startedAt, a.finishedAt)
         : a.finishedAt ? esc(new Date(a.finishedAt).toLocaleString()) : ""}</td>
+      ${activityFilter === "failed" ? `<td class="col-action">${activityRetry(a)}</td>` : ""}
     </tr>`).join("");
     const next = items.length
       ? `<div class="activity-table-wrap"><table class="data-table">
-          <thead><tr><th>#</th><th>Title</th><th>Artist</th><th>Album</th><th>Status</th><th>Time</th></tr></thead>
+          <thead><tr><th>#</th><th>Title</th><th>Artist</th><th>Album</th><th>Status</th><th>Time</th>
+          ${activityFilter === "failed" ? "<th>Action</th>" : ""}</tr></thead>
           <tbody>${rows}</tbody></table></div>`
       : `<div class="empty-state">${ACTIVITY_VIEWS[activityFilter].empty}</div>`;
     if (activityRendered !== next) { activityRendered = next; activityContainer.innerHTML = next; }

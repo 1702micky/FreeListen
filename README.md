@@ -99,7 +99,13 @@ history), **Library** (what is saved, with delete), and **Settings**.
   you wait, so queuing a 50-track album takes seconds.
 - Activity counters open separate lists for the live queue, completed
   downloads, failures (including the reason), and tracks already in the
-  library. The latest 300 finished entries and unfinished work persist in
+  library. **Retry** requeues an eligible failed track without losing its
+  original error or changing an already selected recording; a repeated click
+  doesn't add it again. It doesn't replay an interrupted write or a whole
+  M3U export. Active downloads show YouTube or SoundCloud as the source,
+  the measured transfer rate and progress when the downloader reports them,
+  and a link when the exact recording page is known. Conversion and tagging
+  don't show a network speed. The latest 300 finished entries and unfinished work persist in
   the `/config` volume. Safe pending work and waiting M3U exports resume in
   order after restart. If the process stopped while writing to the library or
   an M3U, Activity flags it for review instead of repeating a possible write.
