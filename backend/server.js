@@ -896,7 +896,7 @@ app.post("/api/library/album-status", (req, res) => {
 });
 
 function requireIdleLibrary() {
-  if (activeJobs || pending.length || activePlaylistExports.size) {
+  if (activeJobs || pending.length || activePlaylistExports.size || playlistPreparations.size) {
     throw Object.assign(new Error("Wait for downloads and playlist exports to finish"), { status: 409 });
   }
 }
@@ -975,7 +975,7 @@ async function getSpotifyToken() {
   const res = await fetch("https://accounts.spotify.com/api/token", {
     method: "POST",
     headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
-    body: "grant_type=client_credentials",
+    body: "grant_type=client_credentials", signal: AbortSignal.timeout(10000), redirect: "error",
   });
   if (!res.ok) throw new Error(`Spotify auth failed (${res.status})`);
   const data = await res.json();
@@ -984,26 +984,53 @@ async function getSpotifyToken() {
 }
 
 const MAX_PLAYLIST_TRACKS = 500;
+const MAX_PLAYLIST_BATCH_TRACKS = 2000;
+const MAX_PLAYLIST_PREPARATIONS = 12;
+
+function spotifyPlaylistId(raw) {
+  if (typeof raw !== "string" || raw.length > 2048) return null;
+  raw = raw.trim();
+  const uri = /^spotify:playlist:([A-Za-z0-9]{22})$/.exec(raw);
+  if (uri) return uri[1];
+  try {
+    const url = new URL(raw);
+    if (url.origin !== "https://open.spotify.com" || url.username || url.password) return null;
+    return /^\/(?:(?:embed|intl-[a-z]{2}(?:-[a-z]{2})?)\/)?playlist\/([A-Za-z0-9]{22})\/?$/i.exec(url.pathname)?.[1] || null;
+  } catch { return null; }
+}
 
 // Full pagination, used when SPOTIFY_CLIENT_ID/SECRET are configured.
 async function fetchPlaylistViaOfficialApi(playlistId) {
   const token = await getSpotifyToken();
   const headers = { Authorization: `Bearer ${token}` };
+  const request = { headers, signal: AbortSignal.timeout(15000), redirect: "error" };
 
-  const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name,tracks.total`, { headers });
+  const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name,tracks.total`, request);
   if (!metaRes.ok) throw new Error(`Spotify error (${metaRes.status})`);
   const meta = await metaRes.json();
 
   const tracks = [];
-  let next = `https://api.spotify.com/v1/playlists/${playlistId}/tracks`
-    + `?limit=100&fields=next,items(track(id,name,duration_ms,track_number,artists(name),album(name,release_date,images)))`;
+  let omitted = false;
+  const seenPages = new Set();
+  const pagePath = `/v1/playlists/${playlistId}/tracks`;
+  let next = `https://api.spotify.com${pagePath}`
+    + `?limit=100&fields=next,items(track(id,name,type,is_local,duration_ms,track_number,artists(name),album(name,release_date,images)))`;
   while (next && tracks.length < MAX_PLAYLIST_TRACKS) {
-    const pageRes = await fetch(next, { headers });
+    const pageUrl = new URL(next);
+    if (pageUrl.origin !== "https://api.spotify.com" || pageUrl.username || pageUrl.password ||
+        pageUrl.pathname !== pagePath || seenPages.has(pageUrl.href) || seenPages.size >= 12) {
+      omitted = true;
+      break;
+    }
+    seenPages.add(pageUrl.href);
+    const pageRes = await fetch(pageUrl, request);
     if (!pageRes.ok) throw new Error(`Spotify error (${pageRes.status})`);
     const page = await pageRes.json();
-    for (const item of page.items || []) {
-      const t = item.track;
-      if (!t || !t.name) continue;
+    if (!Array.isArray(page.items)) throw new Error("Missing Spotify playlist page");
+    for (const item of page.items) {
+      if (tracks.length >= MAX_PLAYLIST_TRACKS) { omitted = true; break; }
+      const t = item?.track;
+      if (!t || !t.name || t.is_local || (t.type && t.type !== "track")) { omitted = true; continue; }
       // Spotify lists images largest-first; index 1 is the 300px medium.
       const images = t.album?.images || [];
       tracks.push({
@@ -1020,7 +1047,8 @@ async function fetchPlaylistViaOfficialApi(playlistId) {
     next = page.next;
   }
 
-  return { name: meta.name, tracks, truncated: tracks.length >= MAX_PLAYLIST_TRACKS };
+  return { name: meta.name, tracks,
+    truncated: omitted || !!next || (Number.isInteger(meta.tracks?.total) && tracks.length < meta.tracks.total) };
 }
 
 // Spotify's public embed page server-renders the track list into a
@@ -1028,6 +1056,7 @@ async function fetchPlaylistViaOfficialApi(playlistId) {
 async function fetchPlaylistViaEmbed(playlistId) {
   const res = await fetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
     headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" },
+    signal: AbortSignal.timeout(12000), redirect: "error",
   });
   if (!res.ok) throw new Error(`Spotify embed page error (${res.status})`);
   const html = await res.text();
@@ -1038,39 +1067,42 @@ async function fetchPlaylistViaEmbed(playlistId) {
   const entity = data?.props?.pageProps?.state?.data?.entity;
   if (!entity) throw new Error("That playlist isn't public, or doesn't exist");
 
-  const tracks = (entity.trackList || [])
-    .filter(t => t.title)
-    .map(t => ({ title: t.title, artist: t.subtitle || "Unknown artist", album: null, year: null }));
+  if (!Array.isArray(entity.trackList)) throw new Error("Spotify did not return a track list.");
+  const tracks = entity.trackList
+    .filter(t => t?.title && !/^spotify:(episode|local):/.test(t.uri || ""))
+    .map(t => ({ id: /^spotify:track:([A-Za-z0-9]{22})$/.exec(t.uri)?.[1] || null,
+      durationMs: durationMs(t.duration), title: t.title, artist: t.subtitle || "Unknown artist", album: null, year: null }));
 
-  return { name: entity.name || "Playlist", tracks, truncated: tracks.length >= 50 };
+  return { name: entity.name || "Playlist", tracks,
+    truncated: entity.trackList.length >= 50 || tracks.length !== entity.trackList.length ||
+      (Number.isInteger(entity.totalTracks) && tracks.length < entity.totalTracks) };
+}
+
+async function resolveSpotifyPlaylist(id) {
+  if (PLAYLIST_BACKEND_URL) {
+    try {
+      const url = `https://open.spotify.com/playlist/${id}`;
+      const proxy = await fetch(`${PLAYLIST_BACKEND_URL}/api/playlist?url=${encodeURIComponent(url)}`,
+        { signal: AbortSignal.timeout(15000), redirect: "error" });
+      const result = await proxy.json();
+      if (proxy.ok && Array.isArray(result.tracks)) return result;
+      console.warn("Playlist service returned an invalid response, falling back.");
+    } catch (err) {
+      console.warn("Playlist service unreachable, falling back:", err.name || "provider error");
+    }
+  }
+  return (settings.spotifyClientId && settings.spotifyClientSecret)
+    ? fetchPlaylistViaOfficialApi(id) : fetchPlaylistViaEmbed(id);
 }
 
 app.get("/api/playlist", async (req, res) => {
+  const id = spotifyPlaylistId(req.query.url);
+  if (!id) return res.status(400).json({ error: "That doesn't look like a Spotify playlist link." });
   try {
-    const url = req.query.url;
-    const match = typeof url === "string" && url.match(/playlist[/:]([a-zA-Z0-9]+)/);
-    if (!match) return res.status(400).json({ error: "That doesn't look like a Spotify playlist link" });
-    const playlistId = match[1];
-
-    if (PLAYLIST_BACKEND_URL) {
-      try {
-        const proxyRes = await fetch(`${PLAYLIST_BACKEND_URL}/api/playlist?url=${encodeURIComponent(url)}`);
-        const proxyData = await proxyRes.json();
-        if (proxyRes.ok) return res.json(proxyData);
-        console.warn("playlist-backend returned an error, falling back:", proxyData.error);
-      } catch (err) {
-        console.warn("playlist-backend unreachable, falling back:", err.message || err);
-      }
-    }
-
-    const result = (settings.spotifyClientId && settings.spotifyClientSecret)
-      ? await fetchPlaylistViaOfficialApi(playlistId)
-      : await fetchPlaylistViaEmbed(playlistId);
-
-    res.json(result);
+    res.json(await resolveSpotifyPlaylist(id));
   } catch (err) {
     console.error("Playlist fetch failed:", err.message || err);
-    res.status(500).json({ error: err.message || "Playlist fetch failed" });
+    res.status(502).json({ error: "Could not load this Spotify playlist. Check that the link is public and try again." });
   }
 });
 
@@ -1122,6 +1154,8 @@ const inFlight = new Map(); // jobKey -> activity record
 const queueJobs = new Map(); // id -> { job, record, key, writeStarted }
 const retryJobs = new Map(); // retained failed audio rows only; never exposed by the Activity API
 const activePlaylistExports = new Map(); // Spotify id -> { id, name, record, records, phase }
+const playlistPreparations = new Map(); // Spotify id -> { id, record } (read-only preparation is replayable)
+let preparingPlaylist = false;
 let queueStorageError = null;
 let queueStorageTimer = null;
 let queueReadBlocked = false;
@@ -1135,18 +1169,24 @@ function saveQueueOrPause() {
     return job && record.status === "failed" && record.retryId === undefined ? [{ id: record.id, job }] : [];
   });
   for (const task of queueJobs.values()) items.set(task.record.id, task.record);
+  for (const prep of playlistPreparations.values()) items.set(prep.record.id, prep.record);
   for (const batch of activePlaylistExports.values()) {
     items.set(batch.record.id, batch.record);
     for (const record of batch.records) items.set(record.id, record);
   }
   try {
     writeQueue(DOWNLOAD_STORE_FILE, {
-      version: 1, nextId: nextActivityId, historyTruncated: historyTruncated || keep.truncated,
+      // Older builds must fail closed while there is acknowledged prep or
+      // an explicitly no-export batch, rather than replaying a truncated
+      // playlist as an ordinary full M3U export after a rollback.
+      version: playlistPreparations.size || [...activePlaylistExports.values()].some(batch => batch.exportM3U === false) ? 2 : 1,
+      nextId: nextActivityId, historyTruncated: historyTruncated || keep.truncated,
       visible: keep.items.map(record => record.id), records: [...items.values()], retries,
       jobs: [...queueJobs.values()].map(({ record, job, key, writeStarted }) =>
         ({ id: record.id, job, key, writeStarted })),
-      exports: [...activePlaylistExports.values()].map(({ record, records, id, name, phase }) =>
-        ({ recordId: record.id, trackIds: records.map(item => item.id), id, name, phase })),
+      exports: [...activePlaylistExports.values()].map(({ record, records, id, name, phase, exportM3U }) =>
+        ({ recordId: record.id, trackIds: records.map(item => item.id), id, name, phase, exportM3U })),
+      playlistPreparations: [...playlistPreparations.values()].map(({ id, record }) => ({ id, recordId: record.id })),
     });
     activity = keep.items;
     const retainedRetries = new Set(retries.map(item => item.id));
@@ -1165,6 +1205,7 @@ function saveQueueOrPause() {
         if (!saveQueueOrPause()) return;
         pumpQueue();
         processPlaylistExports();
+        pumpPlaylistPreparations();
       }, 5000);
       queueStorageTimer.unref();
     }
@@ -1312,6 +1353,7 @@ function restoreDownloadQueue() {
   let changed = false;
   function interrupt(record, error) {
     Object.assign(record, { status: "failed", finishedAt: Date.now(), error });
+    if (record.kind === "playlist") Object.assign(record, { phase: "finished", detail: error });
     if (!activity.includes(record)) activity.unshift(record);
     changed = true;
   }
@@ -1339,7 +1381,12 @@ function restoreDownloadQueue() {
       continue;
     }
     activePlaylistExports.set(saved.id, { id: saved.id, name: saved.name, record,
-      records: saved.trackIds.map(id => records.get(id)), phase: "waiting" });
+      records: saved.trackIds.map(id => records.get(id)), phase: "waiting", exportM3U: saved.exportM3U !== false });
+  }
+  for (const saved of snapshot.playlistPreparations || []) {
+    const record = records.get(saved.recordId);
+    Object.assign(record, { detail: "Resuming playlist preparation on the server…", prepared: 0 });
+    playlistPreparations.set(saved.id, { id: saved.id, record });
   }
   if (changed) saveQueueOrPause();
 }
@@ -1453,7 +1500,7 @@ app.post("/api/playlist/download", (req, res) => {
       typeof name !== "string" || !Array.isArray(tracks) || !tracks.length || tracks.length > 2000) {
     return res.status(400).json({ error: "Invalid playlist or track count (1–2000)" });
   }
-  if (activePlaylistExports.has(id)) return res.status(409).json({ error: "Playlist export already running" });
+  if (activePlaylistExports.has(id) || playlistPreparations.has(id)) return res.status(409).json({ error: "Playlist export already running" });
   let jobs;
   try { jobs = tracks.map(parseDownload); }
   catch (err) { return res.status(400).json({ error: err.message }); }
@@ -1473,16 +1520,153 @@ app.post("/api/playlist/download", (req, res) => {
   res.json({ ok: true, count: jobs.length, id: record.id });
 });
 
+app.post("/api/playlist/prepare", (req, res) => {
+  const id = spotifyPlaylistId(req.body?.url);
+  if (!id) return res.status(400).json({ error: "That doesn't look like a Spotify playlist link." });
+  const active = playlistPreparations.get(id) || activePlaylistExports.get(id);
+  if (active) return res.status(202).json({ ok: true, id: active.record.id, count: active.record.total ?? null, duplicate: true });
+  if (queueStorageError) return res.status(503).json({ error: "Download queue storage is unavailable. Nothing was added." });
+  if (playlistPreparations.size >= MAX_PLAYLIST_PREPARATIONS) {
+    return res.status(429).json({ error: "Too many playlists are pending preparation. Try again after one finishes." });
+  }
+  const firstId = nextActivityId;
+  const record = addActivity({ title: "Spotify playlist", artist: "Playlist download", kind: "playlist",
+    phase: "preparing", detail: "Playlist added. The server will look up the tracks.", status: "downloading",
+    startedAt: Date.now(), retryBlocked: "playlist-export" });
+  playlistPreparations.set(id, { id, record });
+  if (!saveQueueOrPause()) {
+    playlistPreparations.delete(id);
+    undoStaging(pending.length, firstId);
+    return res.status(503).json({ error: "Download queue storage is unavailable. Nothing was added." });
+  }
+  res.status(202).json({ ok: true, id: record.id, count: null, duplicate: false });
+  setImmediate(pumpPlaylistPreparations);
+});
+
+function playlistTrackInput(track) {
+  if (typeof track?.title !== "string" || !track.title.trim() || track.title.length > 500) return null;
+  const title = track.title.trim();
+  const artist = typeof track.artist === "string" && track.artist.trim() && track.artist.length <= 500
+    ? track.artist.trim() : "Unknown artist";
+  const album = typeof track.album === "string" && track.album.trim() && track.album.length <= 500 ? track.album.trim() : null;
+  const year = typeof track.year === "string" && /^\d{4}$/.test(track.year) ? track.year : null;
+  return { title, artist, album, year, query: `${artist} ${title} lyrics`,
+    trackNumber: Number.isInteger(track.trackNumber) && track.trackNumber > 0 && track.trackNumber < 1000 ? track.trackNumber : null,
+    durationMs: durationMs(track.durationMs), sourceIds: sourceIds({ spotify: track.id }),
+    coverArtUrl: typeof track.coverArtUrl === "string" && track.coverArtUrl.length <= 1024 && allowedCoverArtUrl(track.coverArtUrl)
+      ? track.coverArtUrl : null };
+}
+
+async function preparePlaylist({ id, record }) {
+  const raw = await resolveSpotifyPlaylist(id);
+  if (!Array.isArray(raw?.tracks)) throw new Error("No usable Spotify track list.");
+  const tracks = raw.tracks.slice(0, MAX_PLAYLIST_BATCH_TRACKS).map(playlistTrackInput).filter(Boolean);
+  if (!tracks.length) throw new Error("No downloadable tracks are available for this playlist.");
+  const truncated = raw.truncated !== false || tracks.length !== raw.tracks.length;
+  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim().slice(0, 300) : "Spotify playlist";
+  Object.assign(record, { title: name, total: tracks.length, prepared: 0, truncated,
+    detail: "Preparing track metadata on the server…" });
+
+  // One library scan, then bounded best-effort enrichment for tracks which
+  // are not already reusable. The actual download rechecks matches.
+  let useIndex = settings.duplicateMode === "smart";
+  if (useIndex) {
+    try { await duplicateIndex.refresh(true); }
+    catch (err) { useIndex = false; console.warn("Playlist library preflight failed:", err.code || err.name); }
+  }
+  const enrichment = new Map();
+  const budget = AbortSignal.timeout(25000);
+  await mapLimit(tracks, 4, async track => {
+    const trackId = track.sourceIds.spotify;
+    const existing = useIndex && duplicateIndex.lookup(parseDownload(track).identity);
+    if (!existing && !track.album && trackId && PLAYLIST_BACKEND_URL && !budget.aborted) {
+      let lookup = enrichment.get(trackId);
+      if (!lookup) {
+        lookup = fetch(`${PLAYLIST_BACKEND_URL}/api/track/${trackId}`, {
+          signal: AbortSignal.any([budget, AbortSignal.timeout(4500)]), redirect: "error",
+        }).then(res => res.ok ? res.json() : null).catch(() => null);
+        enrichment.set(trackId, lookup);
+      }
+      const meta = await lookup;
+      if (typeof meta?.album === "string" && meta.album.trim() && meta.album.length <= 500) track.album = meta.album.trim();
+      if (typeof meta?.year === "string" && /^\d{4}$/.test(meta.year)) track.year = meta.year;
+      if (!track.durationMs) track.durationMs = durationMs(meta?.durationMs);
+    }
+    record.prepared++;
+  });
+
+  // Move prep to the ordinary durable worker queue in a single transaction.
+  // Until this save succeeds downloads cannot run. A restart either repeats
+  // only network reads or resumes the ordered queued tracks, never both.
+  const jobs = tracks.map(parseDownload);
+  const firstId = nextActivityId;
+  const prevPending = pending.length;
+  const preparationDetail = record.detail;
+  const repeatedTracks = new Map();
+  const records = jobs.map(job => {
+    // Repeated entries must retain all their positions in the M3U, but a
+    // stable Spotify track ID needs only one audio job within this batch even
+    // when library duplicate detection is disabled.
+    const trackId = job.identity.ids.spotify;
+    if (trackId && repeatedTracks.has(trackId)) return repeatedTracks.get(trackId);
+    const queued = stageDownload(job).record;
+    if (trackId) repeatedTracks.set(trackId, queued);
+    return queued;
+  });
+  Object.assign(record, { phase: "waiting", detail: truncated
+    ? "Spotify returned an incomplete list. Available tracks queued; no M3U will be written."
+    : "Tracks queued. The M3U will be written when they finish." });
+  playlistPreparations.delete(id);
+  activePlaylistExports.set(id, { id, name, record, records, phase: "waiting", exportM3U: !truncated });
+  if (queueStorageError || !saveQueueOrPause()) {
+    undoStaging(prevPending, firstId);
+    activePlaylistExports.delete(id);
+    playlistPreparations.set(id, { id, record });
+    Object.assign(record, { phase: "preparing", detail: preparationDetail });
+    return;
+  }
+  pumpQueue();
+  processPlaylistExports();
+}
+
+function pumpPlaylistPreparations() {
+  if (queueStorageError || preparingPlaylist || !playlistPreparations.size) return;
+  const prep = playlistPreparations.values().next().value;
+  preparingPlaylist = true;
+  preparePlaylist(prep).catch(err => {
+    console.warn("FreeListen playlist preparation failed:", err.code || err.name);
+    playlistPreparations.delete(prep.id);
+    const message = err.message === "No downloadable tracks are available for this playlist." ? err.message
+      : "Could not prepare this playlist. Check that it is public and queue it again.";
+    finishActivity(prep.record, "failed", { phase: "finished", error: message, detail: message });
+  }).finally(() => {
+    preparingPlaylist = false;
+    setImmediate(pumpPlaylistPreparations);
+  });
+}
+
 function processPlaylistExports() {
   if (queueStorageError) return;
   for (const [id, batch] of activePlaylistExports) {
     if (batch.phase !== "waiting" || batch.records.some(isActive)) continue;
+    const record = batch.record;
+    if (batch.exportM3U === false) {
+      const failures = batch.records.filter(item => item.status === "failed").length;
+      const detail = `Spotify returned an incomplete list. ${batch.records.length - failures}/${batch.records.length} available tracks finished; no M3U was written.`;
+      activePlaylistExports.delete(id);
+      finishActivity(record, failures ? "failed" : "completed", { phase: "finished", detail,
+        ...(failures ? { error: `${failures} track(s) failed. See Activity for details.` } : {}) });
+      if (queueStorageError) return;
+      continue;
+    }
     batch.phase = "writing";
+    if (record.kind === "playlist") Object.assign(record, { phase: "writing", detail: "Writing the M3U playlist…" });
     if (!saveQueueOrPause()) {
       batch.phase = "waiting";
+      if (record.kind === "playlist") Object.assign(record, { phase: "waiting", detail: "Waiting for storage before writing M3U." });
       return;
     }
-    const { name, records, record } = batch;
+    const { name, records } = batch;
     let status, extra;
     try {
       const result = exportPlaylist(SAVE_DIR, { name, id, records });
@@ -1494,6 +1678,8 @@ function processPlaylistExports() {
     }
     activity = [record, ...activity.filter(item => item !== record)];
     activePlaylistExports.delete(id);
+    if (record.kind === "playlist") Object.assign(extra, { phase: "finished",
+      detail: status === "completed" ? "The M3U is ready in Library → Playlists." : (extra.error || "M3U export failed.") });
     finishActivity(record, status, extra);
     if (queueStorageError) return;
   }
@@ -1684,7 +1870,7 @@ async function attemptDownload(job, record) {
 // Only listen when started directly, so the test suite can require this file
 // for its pure helpers without a server appearing on a port.
 restoreDownloadQueue();
-queueMicrotask(() => { pumpQueue(); processPlaylistExports(); });
+queueMicrotask(() => { pumpQueue(); processPlaylistExports(); pumpPlaylistPreparations(); });
 
 if (require.main === module) {
   expireLibraryTrash();

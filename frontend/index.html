@@ -534,6 +534,11 @@
         <input id="q" type="search" placeholder="e.g. Bohemian Rhapsody" autocomplete="off" autofocus>
         <button id="btn" type="submit">Search</button>
       </form>
+      <div id="playlistQuickTools" class="toolbar album-tools" hidden>
+        <button type="button" class="toolbar-btn" id="playlistQuickStart">Start playlist download</button>
+        <span class="muted-small" id="playlistReceipt" role="status"></span>
+        <button type="button" class="toolbar-btn" id="playlistOpenActivity" hidden>Open Activity</button>
+      </div>
       <p class="hint" id="hint"></p>
 
       <div class="bar">
@@ -978,6 +983,14 @@
   const topNLabel = document.getElementById("topNLabel");
   const sortLabel = document.getElementById("sortLabel");
   const dlPlaylistAllBtn = document.getElementById("dlPlaylistAll");
+  const playlistQuickTools = document.getElementById("playlistQuickTools");
+  const playlistQuickStart = document.getElementById("playlistQuickStart");
+  const playlistReceipt = document.getElementById("playlistReceipt");
+  const playlistOpenActivity = document.getElementById("playlistOpenActivity");
+  let playlistSubmitting = false;
+  let playlistAcknowledgedUrl = "";
+  let playlistAcknowledgedId = null;
+  let playlistAcknowledgedAt = 0;
   const albumTools = document.getElementById("albumTools");
   const albumStatusEl = document.getElementById("albumStatus");
   const albumCheckBtn = document.getElementById("albumCheck");
@@ -1317,11 +1330,42 @@
     } catch { return false; }
   }
 
+  function canonicalPlaylistUrl(raw) {
+    const value = typeof raw === "string" ? raw.trim() : "";
+    const uri = /^spotify:playlist:([A-Za-z0-9]{22})$/.exec(value);
+    if (uri) return `https://open.spotify.com/playlist/${uri[1]}`;
+    try {
+      const url = new URL(value);
+      if (url.origin !== "https://open.spotify.com" || url.username || url.password) return null;
+      const link = /^\/(?:intl-[a-z]{2}(?:-[a-z]{2})?\/|embed\/)?playlist\/([A-Za-z0-9]{22})\/?$/i.exec(url.pathname);
+      return link ? `https://open.spotify.com/playlist/${link[1]}` : null;
+    } catch { return null; }
+  }
+
+  function refreshPlaylistStart() {
+    const url = canonicalPlaylistUrl(input.value);
+    const acknowledged = Boolean(playlistAcknowledgedId !== null && url && url === playlistAcknowledgedUrl);
+    playlistQuickTools.hidden = !url && !playlistSubmitting && !playlistReceipt.textContent;
+    playlistQuickStart.hidden = !url;
+    playlistQuickStart.disabled = playlistSubmitting || acknowledged;
+    playlistQuickStart.textContent = playlistSubmitting ? "Sending to FreeListen…" : acknowledged ? "Playlist submitted" : "Start playlist download";
+  }
+
+  input.addEventListener("input", () => {
+    const url = canonicalPlaylistUrl(input.value);
+    if (!playlistSubmitting && url !== playlistAcknowledgedUrl) {
+      playlistReceipt.textContent = "";
+      playlistOpenActivity.hidden = true;
+    }
+    refreshPlaylistStart();
+  });
+
   function runSearch(raw, autoSwitch = true) {
     const albumLink = isSpotifyAlbumLink(raw);
-    if (albumLink && autoSwitch && mode !== "playlist") setMode("playlist", false);
-    if (mode === "playlist") return searchSpotifyLink(raw, albumLink);
-    if (albumLink) return setStatus("Open Spotify Links to load this album.");
+    const playlistUrl = canonicalPlaylistUrl(raw);
+    if ((albumLink || playlistUrl) && autoSwitch && mode !== "playlist") setMode("playlist", false);
+    if (mode === "playlist") return searchSpotifyLink(playlistUrl || raw, albumLink);
+    if (albumLink || playlistUrl) return setStatus("Open Spotify Links to preview this link.");
     return search(raw);
   }
 
@@ -1902,9 +1946,9 @@
       if (epoch !== searchEpoch) return;
 
       const tracks = Array.isArray(data.tracks) ? data.tracks : [];
-      const playlistId = !albumLink && url.match(/playlist[/:]([a-zA-Z0-9]+)/)?.[1];
+      const playlistPreviewUrl = albumLink ? "" : canonicalPlaylistUrl(url) || "";
       current = { items: tracks, count: tracks.length, mode: "playlist", popularityFailed: false,
-        albumLink, playlistId, playlistName: data.name || "Playlist", playlistTruncated: !!data.truncated,
+        albumLink, playlistUrl: playlistPreviewUrl, playlistName: data.name || "Playlist", playlistTruncated: !!data.truncated,
         albumBusy: false, albumChecked: false, albumMessage: "" };
       if (!tracks.length) {
         setStatus(`No tracks found in that ${label}.`);
@@ -1922,7 +1966,9 @@
       list.innerHTML = tracks.map(playlistTrackRow).join("");
       dlPlaylistAllBtn.disabled = false;
       dlPlaylistAllBtn.hidden = false;
-      dlPlaylistAllBtn.innerHTML = `${DOWNLOAD_ICON} Download all ${tracks.length} tracks${data.truncated ? "" : " + M3U"}`;
+      dlPlaylistAllBtn.disabled = !playlistPreviewUrl || playlistSubmitting || (playlistAcknowledgedId !== null && playlistPreviewUrl === playlistAcknowledgedUrl);
+      dlPlaylistAllBtn.innerHTML = `${DOWNLOAD_ICON} ${data.truncated ? "Start available tracks" : "Start playlist download + M3U"}`;
+      refreshPlaylistStart();
     } catch (err) {
       if (epoch === searchEpoch) setStatus(err.message || "Something went wrong.", true);
     } finally {
@@ -2197,61 +2243,54 @@
     });
   }
 
+  async function startPlaylistOnServer(rawUrl) {
+    const url = canonicalPlaylistUrl(rawUrl);
+    if (!url || playlistSubmitting || (playlistAcknowledgedId !== null && url === playlistAcknowledgedUrl)) return;
+    playlistSubmitting = true;
+    playlistReceipt.textContent = "Waiting for FreeListen to save this job…";
+    playlistQuickTools.hidden = false;
+    playlistOpenActivity.hidden = true;
+    if (current.mode === "playlist" && !current.albumLink) dlPlaylistAllBtn.disabled = true;
+    refreshPlaylistStart();
+    try {
+      const res = await api("/api/playlist/prepare", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !Number.isSafeInteger(data.id)) {
+        throw new Error(data.error || "FreeListen did not confirm the playlist was saved.");
+      }
+      playlistAcknowledgedUrl = url;
+      playlistAcknowledgedId = data.id;
+      playlistAcknowledgedAt = Date.now();
+      playlistReceipt.textContent = data.duplicate
+        ? "Already saved on the server. You can close this tab."
+        : "Playlist saved on the server. You can close this tab.";
+      playlistOpenActivity.hidden = false;
+      refreshActivitySoon();
+    } catch (err) {
+      playlistReceipt.textContent = err.message || "Playlist was not confirmed. Try again.";
+    } finally {
+      playlistSubmitting = false;
+      if (current.mode === "playlist" && !current.albumLink) {
+        dlPlaylistAllBtn.disabled = !current.playlistUrl || (playlistAcknowledgedId !== null && current.playlistUrl === playlistAcknowledgedUrl);
+      }
+      refreshPlaylistStart();
+    }
+  }
+
   async function downloadPlaylistAll(button) {
     if (button.hidden || current.mode !== "playlist" || !current.items.length) return;
     if (current.albumLink) return queueMissingSpotifyTracks(current, searchEpoch);
-    const { items, playlistId, playlistName, playlistTruncated } = current;
-    if (playlistTruncated || !playlistId) {
-      // Do not export a misleadingly complete playlist from a truncated source.
-      showToast("failed", "M3U export unavailable", "Downloading the available tracks only");
-      return downloadTracksBulk(button, items, rec => rec.artist);
-    }
-    const epoch = searchEpoch;
-    const original = button.innerHTML;
-    button.disabled = true;
-    try {
-      // Resolve existing tracks in one request before expensive external metadata lookups.
-      // The download worker revalidates every match before reusing a file.
-      let matches = new Set();
-      try {
-        const resp = await api("/api/library/matches", { method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tracks: items.map(rec => ({
-            query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist,
-            album: rec.album, ...recordingIdentity(rec)
-          })) })
-        });
-        if (resp.ok) matches = new Set((await resp.json()).matches || []);
-      } catch (err) { console.warn("Library preflight unavailable:", err); }
-      const tracks = [];
-      for (const [i, rec] of items.entries()) {
-        if (epoch === searchEpoch) button.textContent = `Preparing ${i + 1}/${items.length}…`;
-        if (!matches.has(i)) await enrichPlaylistTrack(rec);
-        tracks.push({
-          query: lyricsQueryFor(rec.title, rec.artist), title: rec.title, artist: rec.artist,
-          album: rec.album, year: rec.year, genre: rec.genre,
-          trackNumber: rec.trackNumber, coverArtUrl: rec.coverArtUrl,
-          partOfAlbum: rec.partOfAlbum === true,
-          ...recordingIdentity(rec),
-        });
-      }
-      const resp = await api("/api/playlist/download", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: playlistId, name: playlistName, tracks }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data.error || `Playlist download failed (${resp.status})`);
-      showToast("completed", `Queued ${data.count} tracks`, "M3U will be saved in Playlists when downloads finish");
-      refreshActivitySoon();
-    } catch (err) {
-      showToast("failed", "Playlist download failed", err.message || String(err));
-    } finally {
-      if (epoch === searchEpoch) {
-        button.innerHTML = original;
-        button.disabled = false;
-      }
-    }
+    if (current.playlistUrl) return startPlaylistOnServer(current.playlistUrl);
   }
+
+  playlistQuickStart.addEventListener("click", () => startPlaylistOnServer(input.value));
+  playlistOpenActivity.addEventListener("click", () => {
+    activityFilterChosen = true;
+    activityFilter = "queue";
+    showPage("activity");
+  });
 
   tabs.forEach(t => t.addEventListener("click", () => { if (t.dataset.mode !== mode) setMode(t.dataset.mode); }));
   sortEl.addEventListener("change", () => { if (current.mode === mode && mode !== "playlist" && current.items.length) render(); });
@@ -2384,6 +2423,15 @@
       activeBadge.textContent = outstanding;
       announceFinished(items);
       reconcileAlbumActivity(items);
+      if (playlistAcknowledgedId !== null) {
+        const receipt = items.find(row => row.id === playlistAcknowledgedId);
+        if ((receipt && !["queued", "downloading"].includes(receipt.status)) ||
+            (!receipt && Date.now() - playlistAcknowledgedAt > 15000)) {
+          playlistAcknowledgedId = null;
+          if (!playlistSubmitting && current.mode === "playlist" && !current.albumLink && current.playlistUrl) dlPlaylistAllBtn.disabled = false;
+          refreshPlaylistStart();
+        }
+      }
     } catch {}
   }
 
@@ -2436,6 +2484,20 @@
       }
     } catch {}
     return null;
+  }
+
+  function activityPlaylistPhase(a) {
+    if (a.kind !== "playlist" || a.status !== "downloading") return "";
+    const phases = { preparing: "Preparing on server", waiting: "Waiting for downloads", writing: "Saving M3U" };
+    return Object.hasOwn(phases, a.phase) ? phases[a.phase] : "";
+  }
+
+  function activityPlaylist(a) {
+    if (a.kind !== "playlist") return "";
+    const detail = typeof a.detail === "string" ? a.detail : "";
+    const finished = Number.isSafeInteger(a.prepared) && Number.isSafeInteger(a.total) && a.total > 0
+      && a.prepared >= 0 && a.prepared <= a.total && a.phase === "preparing" ? `${a.prepared}/${a.total} tracks checked` : "";
+    return [detail, finished].filter(Boolean).map(part => `<span class="activity-source">${esc(part)}</span>`).join("");
   }
 
   function activityTransfer(a) {
@@ -2531,8 +2593,9 @@
       <td class="num">${a.status === "queued" ? i - downloading.length + 1 : ""}</td>
       <td>${esc(a.title || "Track")}${a.filename ? `<span class="activity-filename">${esc(a.filename)}</span>` : ""}</td>
       <td>${esc(a.artist || "")}</td><td>${esc(a.album || "")}</td>
-      <td class="activity-transfer"><span class="activity-status">${label[a.status]}</span>
+      <td class="activity-transfer"><span class="activity-status">${activityPlaylistPhase(a) || label[a.status]}</span>
       ${a.status === "downloading" ? activityTransfer(a) : ""}
+      ${activityPlaylist(a)}
       ${a.status === "failed" ? `<span class="activity-error">${esc(a.error || "Download failed without a reported reason.")}</span>` : ""}</td>
       <td class="num">${a.status === "downloading" ? fmtElapsed(a.startedAt, a.finishedAt)
         : a.finishedAt ? esc(new Date(a.finishedAt).toLocaleString()) : ""}</td>

@@ -13,7 +13,7 @@ const validId = id => Number.isSafeInteger(id) && id > 0;
 const badState = () => { throw new Error("Invalid FreeListen download queue snapshot"); };
 
 function validate(state) {
-  if (!state || state.version !== 1 || !validId(state.nextId) ||
+  if (!state || ![1, 2].includes(state.version) || !validId(state.nextId) ||
       !["visible", "records", "jobs", "exports"].every(key => Array.isArray(state[key]))) badState();
   const records = new Map();
   for (const record of state.records) {
@@ -51,10 +51,22 @@ function validate(state) {
     if (!record || !isActive(record) || live.has(record.id) || !/^[A-Za-z0-9]{1,64}$/.test(entry.id) ||
         exportIds.has(entry.id) || !["waiting", "writing"].includes(entry.phase) ||
         typeof entry.name !== "string" || !Array.isArray(entry.trackIds) || !entry.trackIds.length ||
-        entry.trackIds.length > 2000 || entry.trackIds.some(id => !records.has(id))) badState();
+        entry.trackIds.length > 2000 || entry.trackIds.some(id => !records.has(id)) ||
+        (entry.exportM3U !== undefined && typeof entry.exportM3U !== "boolean")) badState();
     exportRows.add(record.id);
     exportIds.add(entry.id);
     live.add(record.id);
+  }
+  if (state.playlistPreparations !== undefined) {
+    if (!Array.isArray(state.playlistPreparations) || state.playlistPreparations.length > 12) badState();
+    for (const entry of state.playlistPreparations) {
+      const record = entry && records.get(entry.recordId);
+      if (!record || !isActive(record) || live.has(record.id) || !/^[A-Za-z0-9]{22}$/.test(entry.id) ||
+          exportIds.has(entry.id)) badState();
+      exportRows.add(record.id);
+      exportIds.add(entry.id);
+      live.add(record.id);
+    }
   }
   if (state.exports.some(e => e.trackIds.some(id => exportRows.has(id)))) badState();
   if ([...records.values()].some(record => isActive(record) && !live.has(record.id))) badState();

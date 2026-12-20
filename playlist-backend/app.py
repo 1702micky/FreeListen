@@ -26,6 +26,8 @@ from SpotipyFree import Spotify
 app = Flask(__name__)
 
 PLAYLIST_ID_RE = re.compile(r"playlist[/:]([a-zA-Z0-9]+)")
+MAX_TRACKS = 2000
+MAX_PAGES = 60
 
 _sp = None
 
@@ -47,7 +49,8 @@ def extract_track(item):
     playlist upfront. Cover art comes from MusicBrainz and the Cover Art
     Archive once a real album name is known, never from Spotify."""
     track = item.get("track") if isinstance(item, dict) else None
-    if not track or not track.get("name"):
+    if (not track or not track.get("name") or item.get("is_local") or track.get("is_local")
+            or track.get("type") not in (None, "track")):
         return None
 
     artists = track.get("artists") or []
@@ -98,21 +101,35 @@ def get_playlist():
 
         # SpotipyFree mirrors spotipy's paging shape.
         items = list(raw.get("items", []))
+        expected_total = raw.get("total")
         next_page = raw.get("next")
+        incomplete = False
+        seen_pages = set()
         while next_page:
-            page = sp.next(raw) if hasattr(sp, "next") else None
-            if not page:
+            if len(items) >= MAX_TRACKS or len(seen_pages) >= MAX_PAGES or next_page in seen_pages:
+                incomplete = True
                 break
-            items.extend(page.get("items", []))
+            seen_pages.add(next_page)
+            page = sp.next(raw) if hasattr(sp, "next") else None
+            if not page or not isinstance(page.get("items"), list):
+                incomplete = True
+                break
+            items.extend(page["items"])
             next_page = page.get("next")
             raw = page
 
+        # Do not advertise a partially resolved response as complete: local
+        # and unavailable entries, paging interruptions and limits each count.
+        if len(items) > MAX_TRACKS or (isinstance(expected_total, int) and len(items) < expected_total):
+            incomplete = True
+        items = items[:MAX_TRACKS]
         tracks = [t for t in (extract_track(item) for item in items) if t]
+        incomplete = incomplete or len(tracks) != len(items)
 
         playlist_meta = sp.playlist(playlist_id) if hasattr(sp, "playlist") else {}
         name = (playlist_meta or {}).get("name", "Playlist")
 
-        return jsonify({"name": name, "tracks": tracks, "truncated": False})
+        return jsonify({"name": name, "tracks": tracks, "truncated": incomplete})
     except Exception as exc:  # noqa: BLE001 - surface whatever SpotipyFree raises
         traceback.print_exc()
         return jsonify({"error": str(exc) or "Playlist fetch failed"}), 500
