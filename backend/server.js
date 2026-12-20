@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
 const ffmpegPath = require("ffmpeg-static");
+const { spotifyAlbumId, fetchSpotifyAlbum } = require("./spotify-album");
 
 const app = express();
 // No CORS middleware on purpose. The frontend is served from this same origin
@@ -75,7 +76,8 @@ function allowedCoverArtUrl(value) {
   try { url = new URL(value); } catch { return false; }
   if (url.protocol !== "https:") return false;
   const host = url.hostname.toLowerCase();
-  return COVER_ART_HOSTS.some(h => host === h || host.endsWith(`.${h}`));
+  return host === "image-cdn-fa.spotifycdn.com"
+    || COVER_ART_HOSTS.some(h => host === h || host.endsWith(`.${h}`));
 }
 
 // LRCLIB needs no key and asks that clients identify themselves.
@@ -464,6 +466,7 @@ async function embedMetadata(srcPath, destPath, format, tags, coverBuffer, lyric
     if (format === "mp3") args.push("-id3v2_version", "3");
     const meta = { title: tags.title, artist: tags.artist };
     if (tags.album) meta.album = tags.album;
+    if (tags.albumArtist) meta.album_artist = tags.albumArtist;
     if (tags.year) meta.date = tags.year;
     if (tags.genre) meta.genre = tags.genre;
     if (tags.trackNumber) meta.track = tags.trackNumber;
@@ -514,6 +517,7 @@ function probeMetadata(filePath) {
       resolve({
         title: tags.title || null,
         artist: tags.artist || null,
+        albumArtist: tags.album_artist || tags.albumartist || tags["album artist"] || null,
         album: tags.album || null,
         year: (tags.date || "").slice(0, 4) || null,
         genre: tags.genre || null,
@@ -595,7 +599,7 @@ function findExistingDownload(dir, baseName) {
 function renderDestination(tags, trackNumber) {
   const n = Number(trackNumber);
   const values = {
-    artist: tags.artist || "",
+    artist: (tags.album && tags.albumArtist) || tags.artist || "",
     album: tags.album || "",
     title: tags.title || "",
     track: Number.isInteger(n) && n > 0 && n < 1000 ? String(n).padStart(2, "0") : "",
@@ -707,6 +711,7 @@ app.get("/api/library", async (req, res) => {
         filename,
         title: tags.title || filename.replace(AUDIO_EXT_RE, ""),
         artist: tags.artist || null,
+        albumArtist: tags.albumArtist || null,
         album: tags.album || null,
         year: tags.year || null,
         genre: tags.genre || null,
@@ -883,6 +888,18 @@ app.get("/api/playlist", async (req, res) => {
   }
 });
 
+app.get("/api/spotify/album", async (req, res) => {
+  const id = spotifyAlbumId(req.query.url);
+  if (!id) return res.status(400).json({ error: "That doesn't look like a Spotify album link." });
+  try {
+    const getToken = settings.spotifyClientId && settings.spotifyClientSecret ? getSpotifyToken : undefined;
+    res.json(await fetchSpotifyAlbum(id, { getToken }));
+  } catch (err) {
+    console.error("Spotify album fetch failed:", err.message || err);
+    res.status(502).json({ error: "Could not load this Spotify album. Check that the link is public and try again." });
+  }
+});
+
 // playlist-backend's listing carries no album or year, and each lookup takes
 // 2 to 5 seconds, so the frontend asks per track at download time. The embed
 // and official-API sources already return album data in the listing.
@@ -944,7 +961,7 @@ function pumpQueue() {
 }
 
 app.post("/api/download", (req, res) => {
-  const { query, title, artist, album, year, genre, trackNumber, coverArtUrl, partOfAlbum } = req.body || {};
+  const { query, title, artist, album, albumArtist, year, genre, trackNumber, coverArtUrl, partOfAlbum } = req.body || {};
   if (typeof query !== "string" || !query.trim()) {
     return res.status(400).json({ error: "query is required" });
   }
@@ -956,7 +973,10 @@ app.post("/api/download", (req, res) => {
   const asAlbumTrack = partOfAlbum === true || settings.singleFiling === "album";
 
   const tags = { title, artist };
-  if (asAlbumTrack && typeof album === "string" && album.trim()) tags.album = album.trim();
+  if (asAlbumTrack && typeof album === "string" && album.trim()) {
+    tags.album = album.trim();
+    if (typeof albumArtist === "string" && albumArtist.trim()) tags.albumArtist = albumArtist.trim();
+  }
   if (typeof year === "string" && /^\d{4}$/.test(year)) tags.year = year;
   if (typeof genre === "string" && genre.trim()) tags.genre = genre.trim();
   const trackNum = Number(trackNumber);
