@@ -2850,10 +2850,10 @@
   }
   function renderPlaylists(items) {
     librarySummary.textContent = items.length + " playlists";
-    libraryContainer.innerHTML = '<div class="library-notice">Edit, rename or trash M3U files. These actions do not delete audio tracks.</div>' +
+    libraryContainer.innerHTML = '<div class="library-notice">Trash playlist file affects only the M3U. Trash downloaded tracks keeps the M3U and skips tracks shared with other playlists.</div>' +
       (items.length ? items.map(item => '<div class="library-file-row"><div><strong>' + esc(item.name) + '</strong><div class="muted-small">' + fmtSize(item.size) +
         '</div></div>' + libraryButton("Edit", "edit-playlist", item.name) + libraryButton("Rename", "rename-playlist", item.name) +
-        libraryButton("Trash", "trash-playlist", item.name) + '</div>').join("") : '<div class="empty-state">No M3U playlists yet.</div>');
+        libraryButton("Trash playlist file", "trash-playlist", item.name) + libraryButton("Trash downloaded tracks", "trash-playlist-tracks", item.name) + '</div>').join("") : '<div class="empty-state">No M3U playlists yet.</div>');
   }
   function renderPlaylistEditor(item) {
     playlistEditor = item;
@@ -2877,6 +2877,20 @@
       else if (action === "purge") {
         if (!confirm("Permanently delete this file? This cannot be undone.")) return;
         await libraryApi(trash + "/purge", "POST", { confirm: true });
+      } else if (action === "trash-playlist-tracks") {
+        const plan = await libraryApi(playlist + "/tracks/trash-preview", "POST", {});
+        const counts = plan.skipped.shared.length + " shared, " + plan.skipped.missing.length +
+          " missing and " + plan.skipped.unsafe.length + " non-local or unsafe entries skipped.";
+        if (!plan.move.length) {
+          showToast("completed", "No tracks to trash", counts); return;
+        }
+        if (!confirm("Move " + plan.move.length + " downloaded tracks from " + value +
+          " to Trash for 30 days? The playlist file stays unchanged. " + counts)) return;
+        const result = await libraryApi(playlist + "/tracks/trash", "POST", { token: plan.token, confirm: true });
+        showToast("completed", result.moved.length + " tracks moved to Trash",
+          result.moved.filter(item => item.warning).length ?
+            "Some lyrics could not be moved. You can restore the tracks in Trash." :
+            "You can restore them in Library → Trash.");
       } else if (action === "trash-playlist") {
         if (!confirm("Move playlist to trash? Audio files will not be deleted.")) return;
         await libraryApi(playlist, "DELETE");
