@@ -219,6 +219,100 @@ function createLibraryManager(directory) {
     } finally { try { fs.unlinkSync(temp); } catch {} }
     return readPlaylist(name);
   }
+  function playlistTrackPlan(name) {
+    const target = playlistRelative(name);
+    const candidates = new Map(), shared = new Set(), missing = new Set(), unsafe = new Set();
+    function scan(dir, result = []) {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (e.name.toLowerCase() === TRASH) continue;
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) scan(full, result);
+        else if (PLAYLIST.test(e.name)) {
+          if (!e.isFile()) fail("Cannot safely read playlist: " + e.name, 409);
+          result.push(path.relative(root, full));
+        }
+      }
+      return result.sort();
+    }
+    function references(rel) {
+      const absolute = file(rel);
+      if (fs.statSync(absolute).size > MAX_PLAYLIST) fail("Cannot safely read large playlist: " + rel, 409);
+      const bytes = fs.readFileSync(absolute);
+      let content;
+      try { content = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+      catch { fail("Cannot safely read non-UTF-8 playlist: " + rel, 409); }
+      if (content.includes("\0")) fail("Invalid playlist: " + rel, 409);
+      return { digest: crypto.createHash("sha256").update(bytes).digest("hex"),
+        paths: content.split(/\r\n|\n|\r/).map(line => line.trim()).filter(v => v && !v.startsWith("#")) };
+    }
+    function relativeAudio(rel, value) {
+      if (/^[a-z][a-z0-9+.-]*:|^[/\\]{2}|[\x00-\x1f]/i.test(value)) return null;
+      const full = path.resolve(path.dirname(path.join(root, rel)), value.replace(/\\/g, "/"));
+      const relative = path.relative(root, full);
+      if (!AUDIO.test(relative) || relative === ".." || relative.startsWith("../") ||
+          relative.split("/").some(part => part.toLowerCase() === TRASH)) return null;
+      return relative;
+    }
+    const selected = references(target);
+    for (const value of selected.paths) {
+      const relative = relativeAudio(target, value);
+      if (!relative) { unsafe.add(value); continue; }
+      let absolute;
+      try { absolute = checked(relative, { missing: true }); }
+      catch (err) {
+        if (err.status === 400) { unsafe.add(value); continue; }
+        throw err;
+      }
+      const st = stat(absolute);
+      if (!st) { missing.add(relative); continue; }
+      if (!st.isFile()) { unsafe.add(value); continue; }
+      candidates.set(relative, [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs]);
+    }
+    for (const rel of scan(root)) {
+      if (rel === target) continue;
+      for (const value of references(rel).paths) {
+        // Also recognize file URLs and symlink aliases for protection, never for deletion.
+        let ref = value;
+        if (/^file:/i.test(value)) {
+          try { ref = require("node:url").fileURLToPath(value); }
+          catch { fail("Cannot verify a file URL in playlist: " + rel, 409); }
+        }
+        const relative = relativeAudio(rel, ref);
+        if (!relative) continue;
+        if (candidates.has(relative)) shared.add(relative);
+        let full;
+        try { full = fs.realpathSync(path.join(root, relative)); }
+        catch (err) { if (err.code === "ENOENT" || err.code === "ENOTDIR") continue; throw err; }
+        const canonical = path.relative(root, full);
+        if (candidates.has(canonical)) shared.add(canonical);
+      }
+    }
+    const move = [...candidates.keys()].filter(relative => !shared.has(relative)).sort();
+    const skipped = { shared: [...shared].sort(), missing: [...missing].sort(), unsafe: [...unsafe].sort() };
+    const token = crypto.createHash("sha256").update(JSON.stringify([
+      target, selected.digest, move.map(relative => [relative, candidates.get(relative)]), skipped
+    ])).digest("hex");
+    return { move, skipped, token };
+  }
+  function applyPlaylistTrackTrash(name, token, moveAudio = moveToTrash) {
+    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) fail("Confirmation preview required");
+    const plan = playlistTrackPlan(name);
+    if (plan.token !== token) fail("Playlist or library changed; review the action again", 409);
+    const moved = [];
+    try {
+      for (const relative of plan.move) moved.push(moveAudio(relative));
+    } catch (error) {
+      const rollbackErrors = [];
+      for (const item of moved.reverse()) {
+        try { restore(item.id); }
+        catch (err) { rollbackErrors.push(item.path + ": " + err.message); }
+      }
+      if (rollbackErrors.length)
+        fail("Some files could not be rolled back; check Trash: " + rollbackErrors.join("; "), 409);
+      fail("No tracks left in Trash by this action: " + error.message, 409);
+    }
+    return { moved, skipped: plan.skipped };
+  }
   function renamePlaylist(name, newName) {
     const source = file(playlistRelative(name));
     const dest = checked(playlistRelative(newName), { missing: true });
@@ -227,7 +321,7 @@ function createLibraryManager(directory) {
     fs.linkSync(source, dest);
     try { fs.unlinkSync(source); } catch (err) { try { fs.unlinkSync(dest); } catch {} throw err; }
   }
-  return { moveToTrash, listTrash, restore, purge, expireTrash, listPlaylists, readPlaylist, savePlaylist, renamePlaylist,
+  return { moveToTrash, listTrash, restore, purge, expireTrash, listPlaylists, readPlaylist, savePlaylist, renamePlaylist, playlistTrackPlan, applyPlaylistTrackTrash,
     checkRestore: (id, mergeId) => prepareRestore(id, mergeId).e.info,
     inspectTrash: id => entry(id).info,
     trashPlaylist: name => moveToTrash(playlistRelative(name), "playlist"),

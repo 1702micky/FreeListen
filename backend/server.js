@@ -965,6 +965,24 @@ app.post("/api/library/playlists/:name/rename", (req, res) => libraryAction(res,
   libraryManager.renamePlaylist(req.params.name, req.body?.name);
   return { ok: true };
 }));
+app.post("/api/library/playlists/:name/tracks/trash-preview", (req, res) =>
+  libraryAction(res, () => {
+    requireIdleLibrary();
+    return libraryManager.playlistTrackPlan(req.params.name);
+  }));
+app.post("/api/library/playlists/:name/tracks/trash", (req, res) => libraryAction(res, () => {
+  requireIdleLibrary();
+  if (req.body?.confirm !== true) throw Object.assign(new Error("Confirmation required"), { status: 400 });
+  try {
+    const result = libraryManager.applyPlaylistTrackTrash(req.params.name, req.body?.token);
+    for (const item of result.moved) {
+      const absolute = path.join(SAVE_DIR, item.path);
+      tagCache.delete(absolute);
+      artCache.delete(absolute);
+    }
+    return result;
+  } finally { duplicateIndex.invalidate(); }
+}));
 app.delete("/api/library/playlists/:name", (req, res) => libraryAction(res, () => ({ item: libraryManager.trashPlaylist(req.params.name) })));
 // Keep the existing single-file API, but change its destructive operation to trash.
 app.delete("/api/library/:relpath", (req, res) => libraryAction(res, () => ({ ok: true, item: trashAudio(req.params.relpath) })));
