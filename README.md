@@ -383,6 +383,20 @@ own network rather than the public internet.
   directory before touching anything, so it cannot be tricked into deleting
   outside it, then prunes any album or artist folder left empty.
 
+## Troubleshooting local conversion output
+
+For audio you own or are authorized to convert, a failed conversion may report
+`Conversion did not produce a .mp3 file` (or the selected output format).
+This means the converter returned without a file bearing the expected extension.
+The Activity message now distinguishes an empty temporary directory, recognized
+different extensions, and names indicating temporary/partial output. These
+are observations, not proof of the reason, and no filenames, paths, or URLs
+are included in this diagnostic. No source, retry, or conversion behavior changes.
+If the error recurs, copy this redacted message and the relevant converter error
+line (remove paths, URLs, credentials and identifiers) from the app logs.
+Check that temporary storage has free space and is writable. Do not retry
+material you are not authorized to obtain or convert.
+
 ## Known limitations
 
 - YouTube downloads occasionally fail transiently, from a bad format pick or a
