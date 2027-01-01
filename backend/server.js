@@ -11,6 +11,7 @@ const { createDuplicateIndex, compatible, songKey, sourceIds, durationMs, MODES:
 const { execFile } = require("child_process");
 const ytDlp = require("yt-dlp-exec");
 const { makeTransfer, providerFor, runTransfer } = require("./download-telemetry");
+const { missingOutputMessage } = require("./conversion-diagnostics");
 const { createRecordingMatcher, recordingUrl: canonicalRecordingUrl } = require("./recording-matching");
 const ffmpegPath = require("ffmpeg-static");
 const { spotifyAlbumId, fetchSpotifyAlbum } = require("./spotify-album");
@@ -1809,8 +1810,9 @@ async function attemptDownload(job, record) {
     liveTransfers.set(record, transfer);
     await runTransfer(ytDlp, selected || `${prefix}1:${query}`, ytDlpOpts, { env: ytDlpEnv }, update => transfer.accept(update));
 
-    const produced = fs.readdirSync(tmpDir).find(f => f.toLowerCase().endsWith(`.${format}`));
-    if (!produced) throw new Error(`Conversion did not produce a .${format} file`);
+    const entries = fs.readdirSync(tmpDir);
+    const produced = entries.find(f => f.toLowerCase().endsWith(`.${format}`));
+    if (!produced) throw new Error(missingOutputMessage(entries, format));
     const rawPath = path.join(tmpDir, produced);
     transfer.tagging();
 
